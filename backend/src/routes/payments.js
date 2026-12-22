@@ -3,13 +3,12 @@ const { rateLimit } = require('express-rate-limit');
 const { z } = require('zod');
 const { safeEqualStrings } = require('../lib/crypto');
 const { verifyCheckoutSignature, withTimeout } = require('../lib/razorpay');
+const { isRetryEligibleOrder } = require('../lib/paymentState');
 const {
-  SETTLED_ORDER_STATUSES,
-  SETTLED_PAYMENT_STATUSES,
-  canAdvanceOrderStatus,
-  canAdvancePaymentStatus,
-  isRetryEligibleOrder,
-} = require('../lib/paymentState');
+  settleCapturedPayment,
+  recordAuthorizedPayment,
+  recordFailedPayment,
+} = require('../services/paymentSettlement');
 
 const verifyPaymentSchema = z
   .object({
@@ -31,16 +30,6 @@ const failureReportSchema = z
     errorDescription: z.string().trim().max(250).optional(),
   })
   .strict();
-
-function sanitizeMethod(method) {
-  if (typeof method !== 'string' || !method) return null;
-  const allowed = ['card', 'upi', 'netbanking', 'wallet', 'emi', 'paylater'];
-  return allowed.includes(method.toLowerCase()) ? method.toLowerCase() : 'other';
-}
-
-function addDays(baseDate, days) {
-  return new Date(baseDate.getTime() + days * 24 * 60 * 60 * 1000);
-}
 
 function createPaymentsRouter({
   prisma,
@@ -99,7 +88,6 @@ function createPaymentsRouter({
       });
     }
 
-    // Always bind verification against the server-stored razorpayOrderId.
     if (!safeEqualStrings(order.razorpayOrderId, razorpayOrderId)) {
       return res.status(400).json({
         error: 'Order identifier mismatch.',
@@ -117,12 +105,11 @@ function createPaymentsRouter({
       });
     }
 
-    const keySecret = env.RAZORPAY_KEY_SECRET;
     const signatureValid = verifyCheckoutSignature({
       orderId: order.razorpayOrderId,
       paymentId: razorpayPaymentId,
       signature: razorpaySignature,
-      keySecret,
+      keySecret: env.RAZORPAY_KEY_SECRET,
     });
 
     if (!signatureValid) {
@@ -132,7 +119,6 @@ function createPaymentsRouter({
       });
     }
 
-    // Authoritative server-to-server check with Razorpay.
     let rzpPayment;
     try {
       rzpPayment = await withTimeout(
@@ -161,98 +147,19 @@ function createPaymentsRouter({
     }
 
     const providerStatus = String(rzpPayment.status || '').toLowerCase();
-    const safeMethod = sanitizeMethod(rzpPayment.method);
-    const capturedAt =
-      providerStatus === 'captured' ? new Date() : null;
 
     if (providerStatus === 'captured') {
-      const outcome = await prisma.$transaction(async (tx) => {
-        const lockedRows = await tx.$queryRaw`
-          SELECT id, status, user_id, plan_id, amount_paise
-          FROM orders
-          WHERE id = ${order.id}::uuid
-          FOR UPDATE
-        `;
-        const lockedOrder = lockedRows[0];
-        if (!lockedOrder || lockedOrder.user_id !== userId) {
-          return { notFound: true };
-        }
-
-        const existingPayment = await tx.payment.findUnique({
-          where: { razorpayPaymentId },
-        });
-        if (existingPayment && existingPayment.orderId !== order.id) {
-          return { paymentConflict: true };
-        }
-
-        let payment;
-        if (!existingPayment) {
-          payment = await tx.payment.create({
-            data: {
-              orderId: order.id,
-              userId,
-              razorpayPaymentId,
-              amountPaise: order.amountPaise,
-              currency: order.currency,
-              method: safeMethod,
-              status: 'CAPTURED',
-              signatureVerified: true,
-              capturedAt,
-            },
-          });
-        } else {
-          const nextStatus = canAdvancePaymentStatus(existingPayment.status, 'CAPTURED')
-            ? 'CAPTURED'
-            : existingPayment.status;
-          payment = await tx.payment.update({
-            where: { id: existingPayment.id },
-            data: {
-              status: nextStatus,
-              method: safeMethod || existingPayment.method,
-              signatureVerified: true,
-              capturedAt: existingPayment.capturedAt || capturedAt,
-              errorCode: null,
-              errorDescription: null,
-            },
-          });
-        }
-
-        const nextOrderStatus = canAdvanceOrderStatus(lockedOrder.status, 'PAID')
-          ? 'PAID'
-          : lockedOrder.status;
-
-        const updatedOrder = await tx.order.update({
-          where: { id: order.id },
-          data: { status: nextOrderStatus },
-        });
-
-        const existingSub = await tx.subscription.findUnique({
-          where: { orderId: order.id },
-        });
-
-        let subscription = existingSub;
-        let alreadyProcessed = Boolean(existingSub);
-        if (!existingSub) {
-          const startsAt = new Date();
-          subscription = await tx.subscription.create({
-            data: {
-              userId,
-              planId: order.planId,
-              orderId: order.id,
-              status: 'ACTIVE',
-              startsAt,
-              expiresAt: addDays(startsAt, order.plan.durationDays),
-            },
-          });
-        }
-
-        return {
-          alreadyProcessed,
-          order: updatedOrder,
-          payment,
-          subscription,
-        };
-      });
+      const outcome = await prisma.$transaction((tx) =>
+        settleCapturedPayment(tx, {
+          orderId: order.id,
+          expectedUserId: userId,
+          planDurationDays: order.plan.durationDays,
+          razorpayOrderId: order.razorpayOrderId,
+          razorpayPaymentId,
+          method: rzpPayment.method || null,
+          signatureVerified: true,
+        })
+      );
 
       if (outcome.notFound) {
         return res.status(404).json({ error: 'Order not found.', code: 'ORDER_NOT_FOUND' });
@@ -293,62 +200,16 @@ function createPaymentsRouter({
     }
 
     if (providerStatus === 'authorized') {
-      // Payment is only authorized — DO NOT activate subscription yet.
-      const outcome = await prisma.$transaction(async (tx) => {
-        const lockedRows = await tx.$queryRaw`
-          SELECT id, status, user_id FROM orders WHERE id = ${order.id}::uuid FOR UPDATE
-        `;
-        const lockedOrder = lockedRows[0];
-        if (!lockedOrder || lockedOrder.user_id !== userId) {
-          return { notFound: true };
-        }
-
-        const existingPayment = await tx.payment.findUnique({
-          where: { razorpayPaymentId },
-        });
-        if (existingPayment && existingPayment.orderId !== order.id) {
-          return { paymentConflict: true };
-        }
-
-        let payment;
-        if (!existingPayment) {
-          payment = await tx.payment.create({
-            data: {
-              orderId: order.id,
-              userId,
-              razorpayPaymentId,
-              amountPaise: order.amountPaise,
-              currency: order.currency,
-              method: safeMethod,
-              status: 'AUTHORIZED',
-              signatureVerified: true,
-            },
-          });
-        } else {
-          const nextStatus = canAdvancePaymentStatus(existingPayment.status, 'AUTHORIZED')
-            ? 'AUTHORIZED'
-            : existingPayment.status;
-          payment = await tx.payment.update({
-            where: { id: existingPayment.id },
-            data: {
-              status: nextStatus,
-              method: safeMethod || existingPayment.method,
-              signatureVerified: true,
-            },
-          });
-        }
-
-        const nextOrderStatus = canAdvanceOrderStatus(lockedOrder.status, 'ATTEMPTED')
-          ? 'ATTEMPTED'
-          : lockedOrder.status;
-
-        const updatedOrder = await tx.order.update({
-          where: { id: order.id },
-          data: { status: nextOrderStatus },
-        });
-
-        return { order: updatedOrder, payment };
-      });
+      const outcome = await prisma.$transaction((tx) =>
+        recordAuthorizedPayment(tx, {
+          orderId: order.id,
+          expectedUserId: userId,
+          razorpayOrderId: order.razorpayOrderId,
+          razorpayPaymentId,
+          method: rzpPayment.method || null,
+          signatureVerified: true,
+        })
+      );
 
       if (outcome.notFound) {
         return res.status(404).json({ error: 'Order not found.', code: 'ORDER_NOT_FOUND' });
@@ -360,11 +221,10 @@ function createPaymentsRouter({
         });
       }
 
-      const alreadyCaptured = SETTLED_PAYMENT_STATUSES.includes(outcome.payment.status);
-      return res.status(alreadyCaptured ? 200 : 202).json({
-        status: alreadyCaptured ? 'captured' : 'authorized',
-        subscriptionActivated: alreadyCaptured,
-        message: alreadyCaptured
+      return res.status(outcome.alreadyCaptured ? 200 : 202).json({
+        status: outcome.alreadyCaptured ? 'captured' : 'authorized',
+        subscriptionActivated: outcome.alreadyCaptured,
+        message: outcome.alreadyCaptured
           ? 'Payment is already captured.'
           : 'Payment is authorized and awaiting capture. Subscription is not active yet.',
         order: {
@@ -382,55 +242,18 @@ function createPaymentsRouter({
     }
 
     if (providerStatus === 'failed') {
-      await prisma.$transaction(async (tx) => {
-        const lockedRows = await tx.$queryRaw`
-          SELECT id, status, user_id FROM orders WHERE id = ${order.id}::uuid FOR UPDATE
-        `;
-        const lockedOrder = lockedRows[0];
-        if (!lockedOrder || lockedOrder.user_id !== userId) return;
-
-        const existingPayment = await tx.payment.findUnique({
-          where: { razorpayPaymentId },
-        });
-        if (existingPayment && existingPayment.orderId !== order.id) return;
-
-        if (!existingPayment) {
-          await tx.payment.create({
-            data: {
-              orderId: order.id,
-              userId,
-              razorpayPaymentId,
-              amountPaise: order.amountPaise,
-              currency: order.currency,
-              method: safeMethod,
-              status: 'FAILED',
-              errorCode: rzpPayment.error_code ? String(rzpPayment.error_code).slice(0, 64) : null,
-              errorDescription: rzpPayment.error_description
-                ? String(rzpPayment.error_description).slice(0, 250)
-                : null,
-              signatureVerified: true,
-            },
-          });
-        } else if (canAdvancePaymentStatus(existingPayment.status, 'FAILED')) {
-          await tx.payment.update({
-            where: { id: existingPayment.id },
-            data: {
-              status: 'FAILED',
-              errorCode: rzpPayment.error_code ? String(rzpPayment.error_code).slice(0, 64) : null,
-              errorDescription: rzpPayment.error_description
-                ? String(rzpPayment.error_description).slice(0, 250)
-                : null,
-            },
-          });
-        }
-
-        if (canAdvanceOrderStatus(lockedOrder.status, 'ATTEMPTED')) {
-          await tx.order.update({
-            where: { id: order.id },
-            data: { status: 'ATTEMPTED' },
-          });
-        }
-      });
+      await prisma.$transaction((tx) =>
+        recordFailedPayment(tx, {
+          orderId: order.id,
+          expectedUserId: userId,
+          razorpayOrderId: order.razorpayOrderId,
+          razorpayPaymentId,
+          method: rzpPayment.method || null,
+          errorCode: rzpPayment.error_code || null,
+          errorDescription: rzpPayment.error_description || null,
+          signatureVerified: true,
+        })
+      );
 
       return res.status(400).json({
         error: 'Payment failed. You can safely retry using the same order.',
@@ -464,97 +287,16 @@ function createPaymentsRouter({
     }
 
     const { orderId, razorpayPaymentId, errorCode, errorDescription } = parsed.data;
-    const userId = req.user.id;
-
-    const outcome = await prisma.$transaction(async (tx) => {
-      const lockedRows = await tx.$queryRaw`
-        SELECT id, user_id, razorpay_order_id, status, amount_paise, currency
-        FROM orders
-        WHERE id = ${orderId}::uuid
-        FOR UPDATE
-      `;
-      const lockedOrder = lockedRows[0];
-      if (!lockedOrder || lockedOrder.user_id !== userId) {
-        return { notFound: true };
-      }
-
-      // Never downgrade settled orders from client reports.
-      if (SETTLED_ORDER_STATUSES.includes(lockedOrder.status)) {
-        return {
-          recorded: false,
-          reason: 'order_already_settled',
-          orderId: lockedOrder.id,
-          orderStatus: lockedOrder.status,
-          retryEligible: false,
-        };
-      }
-
-      if (razorpayPaymentId) {
-        const existingPayment = await tx.payment.findUnique({
-          where: { razorpayPaymentId },
-        });
-        if (existingPayment && existingPayment.orderId !== lockedOrder.id) {
-          return { paymentConflict: true };
-        }
-        if (
-          existingPayment &&
-          (SETTLED_PAYMENT_STATUSES.includes(existingPayment.status) ||
-            existingPayment.status === 'AUTHORIZED')
-        ) {
-          return {
-            recorded: false,
-            reason: 'payment_already_progressed',
-            orderId: lockedOrder.id,
-            orderStatus: lockedOrder.status,
-            retryEligible: false,
-          };
-        }
-
-        if (!existingPayment) {
-          await tx.payment.create({
-            data: {
-              orderId: lockedOrder.id,
-              userId,
-              razorpayPaymentId,
-              amountPaise: lockedOrder.amount_paise,
-              currency: lockedOrder.currency,
-              status: 'FAILED',
-              errorCode: errorCode || null,
-              errorDescription: errorDescription || null,
-              signatureVerified: false,
-            },
-          });
-        } else {
-          await tx.payment.update({
-            where: { id: existingPayment.id },
-            data: {
-              errorCode: errorCode || existingPayment.errorCode,
-              errorDescription: errorDescription || existingPayment.errorDescription,
-            },
-          });
-        }
-      }
-
-      let nextStatus = lockedOrder.status;
-      if (canAdvanceOrderStatus(lockedOrder.status, 'ATTEMPTED')) {
-        await tx.order.update({
-          where: { id: lockedOrder.id },
-          data: { status: 'ATTEMPTED' },
-        });
-        nextStatus = 'ATTEMPTED';
-      }
-
-      return {
-        recorded: true,
-        orderId: lockedOrder.id,
-        orderStatus: nextStatus,
-        razorpayOrderId: lockedOrder.razorpay_order_id,
-        retryEligible: isRetryEligibleOrder({
-          razorpayOrderId: lockedOrder.razorpay_order_id,
-          status: nextStatus,
-        }),
-      };
-    });
+    const outcome = await prisma.$transaction((tx) =>
+      recordFailedPayment(tx, {
+        orderId,
+        expectedUserId: req.user.id,
+        razorpayPaymentId: razorpayPaymentId || null,
+        errorCode: errorCode || null,
+        errorDescription: errorDescription || null,
+        signatureVerified: false,
+      })
+    );
 
     if (outcome.notFound) {
       return res.status(404).json({ error: 'Order not found.', code: 'ORDER_NOT_FOUND' });
@@ -570,7 +312,6 @@ function createPaymentsRouter({
   });
 
   // GET /api/payments/history
-  // Strictly scoped to the authenticated user's own orders, payments, and subscriptions.
   router.get('/history', authMiddleware.requireAuth, async (req, res) => {
     const userId = req.user.id;
     const now = new Date();

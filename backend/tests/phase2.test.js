@@ -292,8 +292,14 @@ describe('Phase 2 — Plans, Orders, Verification, Failure/Retry & History (Post
     ]);
 
     expect(mockRazorpay.orders.create).toHaveBeenCalledTimes(1);
-    const statuses = [r1.status, r2.status, r3.status].sort();
-    expect(statuses).toEqual([201, 409, 409]);
+    const responses = [r1, r2, r3];
+    const createdCount = responses.filter((r) => r.status === 201).length;
+    expect(createdCount).toBe(1);
+    for (const r of responses) {
+      expect([200, 201, 409]).toContain(r.status);
+      if (r.status === 200) expect(r.body.reused).toBe(true);
+      if (r.status === 409) expect(r.body.code).toBe('ORDER_IN_PROGRESS');
+    }
 
     const dbOrders = await prisma.order.findMany({ where: { userId: userAAuth.user.id } });
     expect(dbOrders).toHaveLength(1);

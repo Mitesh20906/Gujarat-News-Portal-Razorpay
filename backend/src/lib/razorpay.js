@@ -20,6 +20,41 @@ function isRazorpayConfigured(env) {
   );
 }
 
+function isWebhookConfigured(env) {
+  if (!env || typeof env.RAZORPAY_WEBHOOK_SECRET !== 'string') {
+    return false;
+  }
+  const secret = env.RAZORPAY_WEBHOOK_SECRET.trim();
+  if (!secret || secret.includes('REPLACE_ME')) {
+    return false;
+  }
+  // Enforce separation between webhook secret and API key secret.
+  if (env.RAZORPAY_KEY_SECRET && secret === env.RAZORPAY_KEY_SECRET) {
+    return false;
+  }
+  return true;
+}
+
+function verifyWebhookSignature({ rawBodyBuffer, signature, webhookSecret }) {
+  if (
+    !Buffer.isBuffer(rawBodyBuffer) ||
+    rawBodyBuffer.length === 0 ||
+    typeof signature !== 'string' ||
+    typeof webhookSecret !== 'string' ||
+    !signature ||
+    !webhookSecret
+  ) {
+    return false;
+  }
+
+  const expected = crypto
+    .createHmac('sha256', webhookSecret)
+    .update(rawBodyBuffer)
+    .digest('hex');
+
+  return safeEqualStrings(expected, signature);
+}
+
 function createRazorpayClient({ keyId, keySecret }) {
   if (!keyId || !keySecret) {
     throw new Error('RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET are required.');
@@ -104,8 +139,10 @@ function withTimeout(promise, timeoutMs = 10000) {
 
 module.exports = {
   isRazorpayConfigured,
+  isWebhookConfigured,
   createRazorpayClient,
   verifyCheckoutSignature,
+  verifyWebhookSignature,
   classifyProviderError,
   withTimeout,
 };

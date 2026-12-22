@@ -11,6 +11,7 @@ const { createAuthRouter } = require('./routes/auth');
 const { createPlansRouter } = require('./routes/plans');
 const { createOrdersRouter } = require('./routes/orders');
 const { createPaymentsRouter } = require('./routes/payments');
+const { createWebhooksRouter } = require('./routes/webhooks');
 
 function createApp({
   prisma,
@@ -50,7 +51,14 @@ function createApp({
 
   app.use(cookieParser());
 
-  // Webhook route (added in Phase 3) will mount express.raw() BEFORE express.json().
+  // CRITICAL: Mount raw-body webhook parser BEFORE express.json() and CSRF middleware
+  // so exact bytes are preserved for X-Razorpay-Signature HMAC-SHA256 verification.
+  app.use(
+    '/api/webhooks/razorpay',
+    express.raw({ type: ['application/json', 'application/*+json'], limit: '1mb' }),
+    createWebhooksRouter({ prisma, env })
+  );
+
   app.use(express.json({ limit: '256kb' }));
 
   app.use(createCsrfProtection(env.FRONTEND_URL));

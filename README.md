@@ -1,6 +1,6 @@
 # Gujarat News Portal — Razorpay Payments Integration (Test Mode)
 
-> **Status:** Phase 2 Complete (Backend payment APIs implemented & verified against PostgreSQL with mocked Razorpay responses; live sandbox verification pending real `rzp_test_*` keys; webhooks and refunds deferred to Phase 3)
+> **Status:** Phase 3 Complete (Secure raw-body webhooks, idempotency, out-of-order safety, and failure/retry handling verified against PostgreSQL with mocked/synthetic signed events; live Razorpay sandbox delivery & tunnel deferred to Phase 5; refunds deferred to Phase 4)
 
 Minimal regional Gujarati news portal (**ગુજરાત સમાચાર પોર્ટલ**) demonstrating **one-time** digital subscription payments using **Razorpay Test Mode**, **Express.js**, **Next.js (App Router, JS)**, **Tailwind CSS**, and **PostgreSQL + Prisma 6**.
 
@@ -40,10 +40,11 @@ Minimal regional Gujarati news portal (**ગુજરાત સમાચાર �
 │   │   ├── config/env.js                         # Zod env validation + rzp_live_ guardrail
 │   │   ├── lib/                                  # prisma.js, crypto.js, razorpay.js, paymentState.js
 │   │   ├── middleware/                           # auth.js (RBAC), csrf.js, errorHandler.js
-│   │   ├── routes/                               # health.js, auth.js, plans.js, orders.js, payments.js
+│   │   ├── routes/                               # health.js, auth.js, plans.js, orders.js, payments.js, webhooks.js
+│   │   ├── services/                             # paymentSettlement.js (shared transactional state updates)
 │   │   ├── app.js
 │   │   └── server.js
-│   ├── tests/                                    # phase1.test.js + phase2.test.js (PostgreSQL + mocked Razorpay)
+│   ├── tests/                                    # phase1, phase2, phase3 suites (PostgreSQL + mocked/synthetic Razorpay)
 │   ├── .env.example
 │   └── .env.test.example
 ├── frontend/
@@ -128,7 +129,7 @@ npm.cmd run dev
 
 Health checks: `http://localhost:5004/api/health` and `http://localhost:5004/api/health/db`.
 
-## Implemented API Endpoints (Through Phase 2)
+## Implemented API Endpoints (Through Phase 3)
 
 - `GET /api/health` and `GET /api/health/db` — liveness and PostgreSQL connectivity checks
 - `GET /api/auth/csrf`, `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `GET /api/auth/admin-check` — minimal auth, CSRF, rate limiting, and `USER`/`ADMIN` RBAC
@@ -137,8 +138,19 @@ Health checks: `http://localhost:5004/api/health` and `http://localhost:5004/api
 - `POST /api/payments/verify` — ownership check, timing-safe HMAC-SHA256 verification using server-stored `razorpayOrderId`, server-to-server `payments.fetch` confirmation (`captured` required), and transactional idempotent subscription activation
 - `POST /api/payments/failure` — untrusted client failure logging (never overwrites `AUTHORIZED`/`CAPTURED`/`PAID`) keeping unpaid orders eligible for retry
 - `GET /api/payments/history` — strictly user-scoped orders, attempts, and active subscription summary
+- `POST /api/webhooks/razorpay` — raw-body HMAC-SHA256 webhook receiver (`express.raw()` mounted before `express.json()` and CSRF) using dedicated `RAZORPAY_WEBHOOK_SECRET`, `x-razorpay-event-id` transactional idempotency, monotonic state updates for `payment.authorized`, `payment.captured`, `payment.failed`, and `order.paid`, PII stripping before persistence, and safe `PROVIDER_UNKNOWN` order reconciliation
 
-## Phase 1 & 2 Implementation Notes
+## Webhook Configuration & Retry Behavior
+
+- Configure a **separate** `RAZORPAY_WEBHOOK_SECRET` in `backend/.env` (the server returns `503` if it is blank, placeholder, or matches `RAZORPAY_KEY_SECRET`).
+- **Response semantics:**
+  - `401` — missing/invalid `X-Razorpay-Signature` (verified over exact raw bytes with `crypto.timingSafeEqual`).
+  - `400` — missing `x-razorpay-event-id`, malformed JSON, or non-raw body.
+  - `200` — event committed (`processed`), duplicate replay (`duplicate_ignored`), or unrelated/unknown/mismatched event (`ignored`, prevents endless retries and webhook auto-disable).
+  - `500` — transient processing/DB error (entire PostgreSQL transaction including `webhook_events` insert is rolled back so Razorpay retries under exponential backoff for up to 24 hours).
+- **Deferred:** Refund APIs and `refund.*` webhook events are deferred to Phase 4. Public HTTPS tunnel setup (`ngrok`/`cloudflared`) for live Razorpay Test Mode delivery is deferred to Phase 5.
+
+## Phase 1–3 Implementation Notes
 
 - **Razorpay SDK check:** In `razorpay@2.9.9`, `razorpay.payments.refund(paymentId, params, callback)` does **not** forward custom HTTP headers. In Phase 3, refunds will send `X-Refund-Idempotency` via Node 24's built-in `fetch` with Basic Auth.
 - **No `ON DELETE CASCADE`:** All 10 foreign keys in the initial migration use `ON DELETE RESTRICT`.
