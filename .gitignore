@@ -1,0 +1,41 @@
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+!.env.test.example
+**/.env
+**/.env.*
+!**/.env.example
+!**/.env.test.example
+
+# Next.js build output
+.next/
+**/.next/
+out/
+**/out/
+
+# Test coverage and temp files
+coverage/
+**/coverage/
+*.log
+npm-debug.log*
+
+# IDE / OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Prisma generated client (if custom output used)
+backend/src/generated/
+
+# Local certs / tunnel configs / recordings
+*.pem
+*.key
+ngrok.yml
+*.mp4
+*.mov

@@ -1,0 +1,23 @@
+{
+  "name": "gujarat-news-portal-frontend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Minimal Gujarati News Portal frontend (Next.js App Router, JS, Tailwind CSS)",
+  "scripts": {
+    "dev": "next dev -p 3004",
+    "build": "next build",
+    "start": "next start -p 3004",
+    "lint": "eslint ."
+  },
+  "dependencies": {
+    "next": "16.5.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "4.3.5",
+    "eslint": "^9.39.0",
+    "eslint-config-next": "16.5.3",
+    "tailwindcss": "4.3.5"
+  }
+}
