@@ -2,14 +2,40 @@ const express = require('express');
 const helmet = require('helmet');
 const cors = require('cors');
 const cookieParser = require('cookie-parser');
+const { isRazorpayConfigured, createRazorpayClient } = require('./lib/razorpay');
 const { createCsrfProtection } = require('./middleware/csrf');
 const { createAuthMiddleware } = require('./middleware/auth');
 const { notFoundHandler, errorHandler } = require('./middleware/errorHandler');
 const { createHealthRouter } = require('./routes/health');
 const { createAuthRouter } = require('./routes/auth');
+const { createPlansRouter } = require('./routes/plans');
+const { createOrdersRouter } = require('./routes/orders');
+const { createPaymentsRouter } = require('./routes/payments');
 
-function createApp({ prisma, env, loginRateLimitMax = 10 }) {
+function createApp({
+  prisma,
+  env,
+  razorpayClient = null,
+  loginRateLimitMax = 10,
+  orderRateLimitMax = 20,
+  paymentRateLimitMax = 30,
+}) {
   const app = express();
+
+  let lazyRazorpayClient = razorpayClient;
+  function getRazorpayClient() {
+    if (lazyRazorpayClient) {
+      return lazyRazorpayClient;
+    }
+    if (!isRazorpayConfigured(env)) {
+      throw new Error('Razorpay Test Mode credentials are not configured.');
+    }
+    lazyRazorpayClient = createRazorpayClient({
+      keyId: env.RAZORPAY_KEY_ID,
+      keySecret: env.RAZORPAY_KEY_SECRET,
+    });
+    return lazyRazorpayClient;
+  }
 
   app.disable('x-powered-by');
   app.use(helmet());
@@ -38,6 +64,27 @@ function createApp({ prisma, env, loginRateLimitMax = 10 }) {
   app.use(
     '/api/auth',
     createAuthRouter({ prisma, env, authMiddleware, loginRateLimitMax })
+  );
+  app.use('/api/plans', createPlansRouter({ prisma }));
+  app.use(
+    '/api/orders',
+    createOrdersRouter({
+      prisma,
+      env,
+      authMiddleware,
+      getRazorpayClient,
+      orderRateLimitMax,
+    })
+  );
+  app.use(
+    '/api/payments',
+    createPaymentsRouter({
+      prisma,
+      env,
+      authMiddleware,
+      getRazorpayClient,
+      paymentRateLimitMax,
+    })
   );
 
   app.use(notFoundHandler);

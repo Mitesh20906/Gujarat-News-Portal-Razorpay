@@ -14,6 +14,8 @@ enum UserRole {
 }
 
 enum OrderStatus {
+  CREATING
+  PROVIDER_UNKNOWN
   CREATED
   ATTEMPTED
   PAID
@@ -96,7 +98,7 @@ model Order {
   id              String      @id @default(uuid()) @db.Uuid
   userId          String      @map("user_id") @db.Uuid
   planId          String      @map("plan_id") @db.Uuid
-  razorpayOrderId String      @unique @map("razorpay_order_id")
+  razorpayOrderId String?     @unique @map("razorpay_order_id")
   receipt         String      @unique
   idempotencyKey  String?     @unique @map("idempotency_key")
   amountPaise     Int         @map("amount_paise")

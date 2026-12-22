@@ -1,6 +1,6 @@
 # Gujarat News Portal — Razorpay Payments Integration (Test Mode)
 
-> **Status:** Phase 1 Scaffolded & Offline-Verified (Paused for PostgreSQL admin DB creation, folder rename, and Git checkpoint commit)
+> **Status:** Phase 2 Complete (Backend payment APIs implemented & verified against PostgreSQL with mocked Razorpay responses; live sandbox verification pending real `rzp_test_*` keys; webhooks and refunds deferred to Phase 3)
 
 Minimal regional Gujarati news portal (**ગુજરાત સમાચાર પોર્ટલ**) demonstrating **one-time** digital subscription payments using **Razorpay Test Mode**, **Express.js**, **Next.js (App Router, JS)**, **Tailwind CSS**, and **PostgreSQL + Prisma 6**.
 
@@ -34,16 +34,16 @@ Minimal regional Gujarati news portal (**ગુજરાત સમાચાર �
 │   ├── prisma/
 │   │   ├── schema.prisma                         # 7 tables, enums, ON DELETE RESTRICT FKs
 │   │   ├── sql/check_constraints.sql             # Mandatory PostgreSQL CHECK constraints
-│   │   ├── migrations/20261222000000_init/       # Generated initial migration + CHECK SQL
+│   │   ├── migrations/                           # Initial + Phase 2 order idempotency migrations
 │   │   └── seed.js                               # Idempotent plans + env-only demo accounts
 │   ├── src/
 │   │   ├── config/env.js                         # Zod env validation + rzp_live_ guardrail
-│   │   ├── lib/                                  # prisma.js, crypto.js (scrypt/HMAC), razorpay.js
+│   │   ├── lib/                                  # prisma.js, crypto.js, razorpay.js, paymentState.js
 │   │   ├── middleware/                           # auth.js (RBAC), csrf.js, errorHandler.js
-│   │   ├── routes/                               # health.js, auth.js
+│   │   ├── routes/                               # health.js, auth.js, plans.js, orders.js, payments.js
 │   │   ├── app.js
 │   │   └── server.js
-│   ├── tests/phase1.test.js                      # Env, crypto, health, auth, CSRF, RBAC, rate-limit
+│   ├── tests/                                    # phase1.test.js + phase2.test.js (PostgreSQL + mocked Razorpay)
 │   ├── .env.example
 │   └── .env.test.example
 ├── frontend/
@@ -128,7 +128,17 @@ npm.cmd run dev
 
 Health checks: `http://localhost:5004/api/health` and `http://localhost:5004/api/health/db`.
 
-## Phase 1 Implementation Notes
+## Implemented API Endpoints (Through Phase 2)
+
+- `GET /api/health` and `GET /api/health/db` — liveness and PostgreSQL connectivity checks
+- `GET /api/auth/csrf`, `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `GET /api/auth/admin-check` — minimal auth, CSRF, rate limiting, and `USER`/`ADMIN` RBAC
+- `GET /api/plans` — active subscription plans (`MONTHLY_PASS`, `ANNUAL_PASS`) from PostgreSQL
+- `POST /api/orders` — server-priced Razorpay order creation with reservation row, partial unique index concurrency guard, idempotency replay, and ambiguous-timeout receipt reconciliation
+- `POST /api/payments/verify` — ownership check, timing-safe HMAC-SHA256 verification using server-stored `razorpayOrderId`, server-to-server `payments.fetch` confirmation (`captured` required), and transactional idempotent subscription activation
+- `POST /api/payments/failure` — untrusted client failure logging (never overwrites `AUTHORIZED`/`CAPTURED`/`PAID`) keeping unpaid orders eligible for retry
+- `GET /api/payments/history` — strictly user-scoped orders, attempts, and active subscription summary
+
+## Phase 1 & 2 Implementation Notes
 
 - **Razorpay SDK check:** In `razorpay@2.9.9`, `razorpay.payments.refund(paymentId, params, callback)` does **not** forward custom HTTP headers. In Phase 3, refunds will send `X-Refund-Idempotency` via Node 24's built-in `fetch` with Basic Auth.
 - **No `ON DELETE CASCADE`:** All 10 foreign keys in the initial migration use `ON DELETE RESTRICT`.
