@@ -55,6 +55,65 @@ function verifyWebhookSignature({ rawBodyBuffer, signature, webhookSecret }) {
   return safeEqualStrings(expected, signature);
 }
 
+const RAZORPAY_API_BASE = 'https://api.razorpay.com/v1';
+
+function buildBasicAuthHeader(keyId, keySecret) {
+  const token = Buffer.from(`${keyId}:${keySecret}`, 'utf8').toString('base64');
+  return `Basic ${token}`;
+}
+
+/**
+ * Call Razorpay Refunds REST API directly via Node built-in fetch because
+ * razorpay@2.9.9 payments.refund() does not forward X-Refund-Idempotency.
+ */
+function createRefundHttpClient({ keyId, keySecret, fetchImpl = fetch, timeoutMs = 10000 }) {
+  async function requestJson(url, options = {}) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetchImpl(url, {
+        ...options,
+        signal: controller.signal,
+        headers: {
+          Authorization: buildBasicAuthHeader(keyId, keySecret),
+          Accept: 'application/json',
+          ...(options.headers || {}),
+        },
+      });
+      const text = await response.text();
+      let data = null;
+      if (text) {
+        try {
+          data = JSON.parse(text);
+        } catch {
+          data = null;
+        }
+      }
+      return { ok: response.ok, status: response.status, data };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return {
+    createRefund({ razorpayPaymentId, body, idempotencyKey }) {
+      return requestJson(`${RAZORPAY_API_BASE}/payments/${encodeURIComponent(razorpayPaymentId)}/refund`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Refund-Idempotency': idempotencyKey,
+        },
+        body: JSON.stringify(body),
+      });
+    },
+    listRefunds({ razorpayPaymentId }) {
+      return requestJson(`${RAZORPAY_API_BASE}/payments/${encodeURIComponent(razorpayPaymentId)}/refunds?count=100`, {
+        method: 'GET',
+      });
+    },
+  };
+}
+
 function createRazorpayClient({ keyId, keySecret }) {
   if (!keyId || !keySecret) {
     throw new Error('RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET are required.');
@@ -141,6 +200,7 @@ module.exports = {
   isRazorpayConfigured,
   isWebhookConfigured,
   createRazorpayClient,
+  createRefundHttpClient,
   verifyCheckoutSignature,
   verifyWebhookSignature,
   classifyProviderError,

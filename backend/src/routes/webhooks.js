@@ -7,12 +7,22 @@ const {
   recordAuthorizedPayment,
   recordFailedPayment,
 } = require('../services/paymentSettlement');
+const {
+  applyRefundUpdate,
+  mapProviderRefundStatus,
+} = require('../services/refundSettlement');
 
-const SUPPORTED_EVENTS = new Set([
+const SUPPORTED_PAYMENT_EVENTS = new Set([
   'payment.authorized',
   'payment.captured',
   'payment.failed',
   'order.paid',
+]);
+
+const SUPPORTED_REFUND_EVENTS = new Set([
+  'refund.created',
+  'refund.processed',
+  'refund.failed',
 ]);
 
 const uuidSchema = z.string().uuid();
@@ -38,8 +48,19 @@ const orderEntitySchema = z.object({
   notes: z.record(z.string(), z.unknown()).nullable().optional(),
 });
 
+const refundEntitySchema = z.object({
+  id: z.string().min(6).max(64),
+  payment_id: z.string().min(6).max(64),
+  amount: z.number().int().positive(),
+  currency: z.string().length(3),
+  status: z.enum(['pending', 'processed', 'failed']),
+  receipt: z.string().max(64).nullable().optional(),
+  notes: z.record(z.string(), z.unknown()).nullable().optional(),
+  speed_processed: z.string().max(32).nullable().optional(),
+});
+
 /**
- * Strip sensitive PII/card fields before persisting webhook event metadata.
+ * Strip sensitive PII/card/bank fields before persisting webhook event metadata.
  */
 function sanitizeWebhookPayload(parsed) {
   const safe = {
@@ -77,6 +98,20 @@ function sanitizeWebhookPayload(parsed) {
     };
   }
 
+  const rfnd = parsed.payload && parsed.payload.refund && parsed.payload.refund.entity;
+  if (rfnd && typeof rfnd === 'object') {
+    safe.payload.refund = {
+      entity: {
+        id: rfnd.id || null,
+        payment_id: rfnd.payment_id || null,
+        amount: rfnd.amount ?? null,
+        currency: rfnd.currency || null,
+        status: rfnd.status || null,
+        speed_processed: rfnd.speed_processed || null,
+      },
+    };
+  }
+
   return safe;
 }
 
@@ -89,8 +124,6 @@ async function findOrReconcileOrder(tx, { rzpOrderId, amount, currency, receipt 
     return { order: direct, reconciled: false };
   }
 
-  // Safe reconciliation for ambiguous CREATING / PROVIDER_UNKNOWN orders ONLY when
-  // provider identifiers, receipt (if present), amount, and currency match strictly.
   let candidate = null;
   if (receipt) {
     candidate = await tx.order.findUnique({
@@ -122,11 +155,35 @@ async function findOrReconcileOrder(tx, { rzpOrderId, amount, currency, receipt 
   return { order: candidate, reconciled: true };
 }
 
+async function findLocalRefundForWebhook(tx, { paymentId, refundEntity }) {
+  const byRzpId = await tx.refund.findUnique({
+    where: { razorpayRefundId: refundEntity.id },
+  });
+  if (byRzpId) {
+    return byRzpId;
+  }
+
+  // Handle webhook arriving BEFORE the refund API HTTP response returns:
+  // match local reservation row via notes.local_refund_id or receipt UUID.
+  const localHint =
+    (refundEntity.notes && typeof refundEntity.notes.local_refund_id === 'string'
+      ? refundEntity.notes.local_refund_id
+      : null) ||
+    (typeof refundEntity.receipt === 'string' ? refundEntity.receipt : null);
+
+  if (localHint && uuidSchema.safeParse(localHint).success) {
+    const byLocalId = await tx.refund.findUnique({ where: { id: localHint } });
+    if (byLocalId && byLocalId.paymentId === paymentId) {
+      return byLocalId;
+    }
+  }
+
+  return null;
+}
+
 function createWebhooksRouter({ prisma, env }) {
   const router = express.Router();
 
-  // No user auth and no CSRF middleware — authenticated strictly via
-  // raw-body HMAC-SHA256 using dedicated RAZORPAY_WEBHOOK_SECRET.
   router.post('/', async (req, res) => {
     if (!isWebhookConfigured(env)) {
       return res.status(503).json({
@@ -188,9 +245,6 @@ function createWebhooksRouter({ prisma, env }) {
 
     try {
       const result = await prisma.$transaction(async (tx) => {
-        // Insert RECEIVED row FIRST inside the transaction so concurrent duplicate
-        // deliveries synchronize on UNIQUE(event_id). Any failure rolls back BOTH
-        // state changes AND this row so Razorpay retries cleanly.
         const eventRow = await tx.webhookEvent.create({
           data: {
             eventId,
@@ -201,8 +255,113 @@ function createWebhooksRouter({ prisma, env }) {
           },
         });
 
-        // Ignore unrelated events (including refund.* deferred to Phase 4).
-        if (!SUPPORTED_EVENTS.has(eventType)) {
+        // Refund webhook lifecycle (Phase 4).
+        if (SUPPORTED_REFUND_EVENTS.has(eventType)) {
+          const rawRefund = parsed.payload && parsed.payload.refund && parsed.payload.refund.entity;
+          const parsedRefund = refundEntitySchema.safeParse(rawRefund);
+          if (!parsedRefund.success) {
+            await tx.webhookEvent.update({
+              where: { id: eventRow.id },
+              data: { status: 'IGNORED', errorMessage: 'invalid_refund_entity', processedAt: new Date() },
+            });
+            return { status: 'ignored', reason: 'invalid_refund_entity', eventId, eventType };
+          }
+          const refundEntity = parsedRefund.data;
+
+          // Validate event type vs provider status consistency.
+          if (eventType === 'refund.processed' && refundEntity.status !== 'processed') {
+            await tx.webhookEvent.update({
+              where: { id: eventRow.id },
+              data: { status: 'IGNORED', errorMessage: 'unexpected_refund_status', processedAt: new Date() },
+            });
+            return { status: 'ignored', reason: 'unexpected_refund_status', eventId, eventType };
+          }
+          if (eventType === 'refund.failed' && refundEntity.status !== 'failed') {
+            await tx.webhookEvent.update({
+              where: { id: eventRow.id },
+              data: { status: 'IGNORED', errorMessage: 'unexpected_refund_status', processedAt: new Date() },
+            });
+            return { status: 'ignored', reason: 'unexpected_refund_status', eventId, eventType };
+          }
+
+          const payment = await tx.payment.findUnique({
+            where: { razorpayPaymentId: refundEntity.payment_id },
+          });
+          if (!payment) {
+            await tx.webhookEvent.update({
+              where: { id: eventRow.id },
+              data: { status: 'IGNORED', errorMessage: 'payment_not_found', processedAt: new Date() },
+            });
+            return { status: 'ignored', reason: 'payment_not_found', eventId, eventType };
+          }
+
+          if (
+            refundEntity.currency !== payment.currency ||
+            refundEntity.amount > payment.amountPaise
+          ) {
+            await tx.webhookEvent.update({
+              where: { id: eventRow.id },
+              data: { status: 'IGNORED', errorMessage: 'refund_payload_mismatch', processedAt: new Date() },
+            });
+            return { status: 'ignored', reason: 'refund_payload_mismatch', eventId, eventType };
+          }
+
+          const localRefund = await findLocalRefundForWebhook(tx, {
+            paymentId: payment.id,
+            refundEntity,
+          });
+          if (!localRefund) {
+            await tx.webhookEvent.update({
+              where: { id: eventRow.id },
+              data: { status: 'IGNORED', errorMessage: 'refund_not_found', processedAt: new Date() },
+            });
+            return { status: 'ignored', reason: 'refund_not_found', eventId, eventType };
+          }
+
+          if (
+            localRefund.paymentId !== payment.id ||
+            localRefund.amountPaise !== refundEntity.amount
+          ) {
+            await tx.webhookEvent.update({
+              where: { id: eventRow.id },
+              data: { status: 'IGNORED', errorMessage: 'refund_amount_or_payment_mismatch', processedAt: new Date() },
+            });
+            return { status: 'ignored', reason: 'refund_amount_or_payment_mismatch', eventId, eventType };
+          }
+
+          const targetStatus =
+            eventType === 'refund.processed'
+              ? 'PROCESSED'
+              : eventType === 'refund.failed'
+                ? 'FAILED'
+                : mapProviderRefundStatus(refundEntity.status);
+
+          const updated = await applyRefundUpdate(tx, {
+            refundId: localRefund.id,
+            paymentId: payment.id,
+            razorpayRefundId: refundEntity.id,
+            targetStatus,
+            errorMessage: targetStatus === 'FAILED' ? 'Refund failed at payment provider' : null,
+            clearUnknown: true,
+          });
+
+          await tx.webhookEvent.update({
+            where: { id: eventRow.id },
+            data: { status: 'PROCESSED', processedAt: new Date() },
+          });
+
+          return {
+            status: 'processed',
+            eventId,
+            eventType,
+            refundStatus: updated.refund.status,
+            paymentStatus: updated.payment.status,
+            subscriptionRevoked: updated.subscriptionRevoked,
+          };
+        }
+
+        // Ignore unrelated events.
+        if (!SUPPORTED_PAYMENT_EVENTS.has(eventType)) {
           await tx.webhookEvent.update({
             where: { id: eventRow.id },
             data: { status: 'IGNORED', errorMessage: 'unsupported_event_type', processedAt: new Date() },
@@ -347,11 +506,9 @@ function createWebhooksRouter({ prisma, env }) {
         return { status: 'processed', eventId, eventType, reconciled };
       });
 
-      // Only acknowledge 200 OK AFTER PostgreSQL transaction commits.
       return res.status(200).json(result);
     } catch (err) {
       if (err && err.code === 'P2002') {
-        // Concurrent or sequential duplicate delivery of the same x-razorpay-event-id.
         const existing = await prisma.webhookEvent
           .findUnique({
             where: { eventId },
@@ -368,8 +525,6 @@ function createWebhooksRouter({ prisma, env }) {
         }
       }
 
-      // Transaction rolled back — event was NOT permanently marked processed.
-      // Return 500 so Razorpay retries under exponential backoff (up to 24h).
       return res.status(500).json({
         error: 'Temporary error processing webhook event.',
         code: 'WEBHOOK_RETRYABLE_ERROR',

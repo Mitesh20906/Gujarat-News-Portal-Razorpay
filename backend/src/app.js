@@ -2,7 +2,11 @@ const express = require('express');
 const helmet = require('helmet');
 const cors = require('cors');
 const cookieParser = require('cookie-parser');
-const { isRazorpayConfigured, createRazorpayClient } = require('./lib/razorpay');
+const {
+  isRazorpayConfigured,
+  createRazorpayClient,
+  createRefundHttpClient,
+} = require('./lib/razorpay');
 const { createCsrfProtection } = require('./middleware/csrf');
 const { createAuthMiddleware } = require('./middleware/auth');
 const { notFoundHandler, errorHandler } = require('./middleware/errorHandler');
@@ -12,14 +16,17 @@ const { createPlansRouter } = require('./routes/plans');
 const { createOrdersRouter } = require('./routes/orders');
 const { createPaymentsRouter } = require('./routes/payments');
 const { createWebhooksRouter } = require('./routes/webhooks');
+const { createAdminRouter } = require('./routes/admin');
 
 function createApp({
   prisma,
   env,
   razorpayClient = null,
+  refundHttpClient = null,
   loginRateLimitMax = 10,
   orderRateLimitMax = 20,
   paymentRateLimitMax = 30,
+  refundRateLimitMax = 20,
 }) {
   const app = express();
 
@@ -36,6 +43,21 @@ function createApp({
       keySecret: env.RAZORPAY_KEY_SECRET,
     });
     return lazyRazorpayClient;
+  }
+
+  let lazyRefundHttpClient = refundHttpClient;
+  function getRefundHttpClient() {
+    if (lazyRefundHttpClient) {
+      return lazyRefundHttpClient;
+    }
+    if (!isRazorpayConfigured(env)) {
+      throw new Error('Razorpay Test Mode credentials are not configured.');
+    }
+    lazyRefundHttpClient = createRefundHttpClient({
+      keyId: env.RAZORPAY_KEY_ID,
+      keySecret: env.RAZORPAY_KEY_SECRET,
+    });
+    return lazyRefundHttpClient;
   }
 
   app.disable('x-powered-by');
@@ -92,6 +114,15 @@ function createApp({
       authMiddleware,
       getRazorpayClient,
       paymentRateLimitMax,
+    })
+  );
+  app.use(
+    '/api/admin',
+    createAdminRouter({
+      prisma,
+      authMiddleware,
+      getRefundHttpClient,
+      refundRateLimitMax,
     })
   );
 

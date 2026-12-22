@@ -503,12 +503,22 @@ describe('Phase 3 — Secure Razorpay Webhooks & Failure Handling (PostgreSQL)',
     expect(mismatchRes.body.status).toBe('ignored');
     expect(mismatchRes.body.reason).toBe('amount_or_currency_mismatch');
 
-    // Deferred refund event (Phase 4)
+    // Unmatched refund event (no matching payment/refund in DB) is safely ignored
     const refundRaw = JSON.stringify({
       entity: 'event',
       event: 'refund.processed',
       contains: ['refund'],
-      payload: { refund: { entity: { id: 'rfnd_001', amount: 9900 } } },
+      payload: {
+        refund: {
+          entity: {
+            id: 'rfnd_001',
+            payment_id: 'pay_UNKNOWN_001',
+            amount: 9900,
+            currency: 'INR',
+            status: 'processed',
+          },
+        },
+      },
     });
     const refundRes = await postRawWebhook(refundRaw, {
       eventId: 'evt_p3_ign_refund',
@@ -516,7 +526,7 @@ describe('Phase 3 — Secure Razorpay Webhooks & Failure Handling (PostgreSQL)',
     });
     expect(refundRes.status).toBe(200);
     expect(refundRes.body.status).toBe('ignored');
-    expect(refundRes.body.reason).toBe('unsupported_event_type');
+    expect(refundRes.body.reason).toBe('payment_not_found');
 
     expect(await prisma.payment.count({ where: { userId: userAuth.user.id } })).toBe(0);
     expect(await prisma.subscription.count({ where: { userId: userAuth.user.id } })).toBe(0);

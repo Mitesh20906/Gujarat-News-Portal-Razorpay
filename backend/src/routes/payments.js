@@ -4,6 +4,7 @@ const { z } = require('zod');
 const { safeEqualStrings } = require('../lib/crypto');
 const { verifyCheckoutSignature, withTimeout } = require('../lib/razorpay');
 const { isRetryEligibleOrder } = require('../lib/paymentState');
+const { computeRefundTotals } = require('../services/refundSettlement');
 const {
   settleCapturedPayment,
   recordAuthorizedPayment,
@@ -385,6 +386,20 @@ function createPaymentsRouter({
               signatureVerified: true,
               capturedAt: true,
               createdAt: true,
+              refunds: {
+                orderBy: { createdAt: 'desc' },
+                select: {
+                  id: true,
+                  razorpayRefundId: true,
+                  amountPaise: true,
+                  speed: true,
+                  status: true,
+                  providerOutcomeUnknown: true,
+                  reason: true,
+                  processedAt: true,
+                  createdAt: true,
+                },
+              },
             },
           },
         },
@@ -397,6 +412,14 @@ function createPaymentsRouter({
         ...order,
         amountInr: order.amountPaise / 100,
         retryEligible: isRetryEligibleOrder(order),
+        payments: order.payments.map((payment) => {
+          const totals = computeRefundTotals(payment.refunds, payment.amountPaise);
+          return {
+            ...payment,
+            pendingRefundAmountPaise: totals.pendingPaise,
+            refundableAmountPaise: totals.remainingPaise,
+          };
+        }),
       })),
     });
   });

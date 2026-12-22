@@ -1,6 +1,6 @@
 # Gujarat News Portal — Razorpay Payments Integration (Test Mode)
 
-> **Status:** Phase 3 Complete (Secure raw-body webhooks, idempotency, out-of-order safety, and failure/retry handling verified against PostgreSQL with mocked/synthetic signed events; live Razorpay sandbox delivery & tunnel deferred to Phase 5; refunds deferred to Phase 4)
+> **Status:** Phase 4 Complete (Admin-only idempotent refunds, `X-Refund-Idempotency` via Node built-in `fetch`, `refund.*` webhooks, payment/subscription refund state transitions, and extended history/admin pagination verified against PostgreSQL with mocked Razorpay responses; frontend checkout/history/admin UI and live sandbox tunnel deferred to Phase 5)
 
 Minimal regional Gujarati news portal (**ગુજરાત સમાચાર પોર્ટલ**) demonstrating **one-time** digital subscription payments using **Razorpay Test Mode**, **Express.js**, **Next.js (App Router, JS)**, **Tailwind CSS**, and **PostgreSQL + Prisma 6**.
 
@@ -40,11 +40,11 @@ Minimal regional Gujarati news portal (**ગુજરાત સમાચાર �
 │   │   ├── config/env.js                         # Zod env validation + rzp_live_ guardrail
 │   │   ├── lib/                                  # prisma.js, crypto.js, razorpay.js, paymentState.js
 │   │   ├── middleware/                           # auth.js (RBAC), csrf.js, errorHandler.js
-│   │   ├── routes/                               # health.js, auth.js, plans.js, orders.js, payments.js, webhooks.js
-│   │   ├── services/                             # paymentSettlement.js (shared transactional state updates)
+│   │   ├── routes/                               # health, auth, plans, orders, payments, webhooks, admin
+│   │   ├── services/                             # paymentSettlement.js, refundSettlement.js
 │   │   ├── app.js
 │   │   └── server.js
-│   ├── tests/                                    # phase1, phase2, phase3 suites (PostgreSQL + mocked/synthetic Razorpay)
+│   ├── tests/                                    # phase1–phase4 suites (PostgreSQL + mocked/synthetic Razorpay)
 │   ├── .env.example
 │   └── .env.test.example
 ├── frontend/
@@ -129,7 +129,7 @@ npm.cmd run dev
 
 Health checks: `http://localhost:5004/api/health` and `http://localhost:5004/api/health/db`.
 
-## Implemented API Endpoints (Through Phase 3)
+## Implemented API Endpoints (Through Phase 4)
 
 - `GET /api/health` and `GET /api/health/db` — liveness and PostgreSQL connectivity checks
 - `GET /api/auth/csrf`, `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `GET /api/auth/admin-check` — minimal auth, CSRF, rate limiting, and `USER`/`ADMIN` RBAC
@@ -137,8 +137,18 @@ Health checks: `http://localhost:5004/api/health` and `http://localhost:5004/api
 - `POST /api/orders` — server-priced Razorpay order creation with reservation row, partial unique index concurrency guard, idempotency replay, and ambiguous-timeout receipt reconciliation
 - `POST /api/payments/verify` — ownership check, timing-safe HMAC-SHA256 verification using server-stored `razorpayOrderId`, server-to-server `payments.fetch` confirmation (`captured` required), and transactional idempotent subscription activation
 - `POST /api/payments/failure` — untrusted client failure logging (never overwrites `AUTHORIZED`/`CAPTURED`/`PAID`) keeping unpaid orders eligible for retry
-- `GET /api/payments/history` — strictly user-scoped orders, attempts, and active subscription summary
-- `POST /api/webhooks/razorpay` — raw-body HMAC-SHA256 webhook receiver (`express.raw()` mounted before `express.json()` and CSRF) using dedicated `RAZORPAY_WEBHOOK_SECRET`, `x-razorpay-event-id` transactional idempotency, monotonic state updates for `payment.authorized`, `payment.captured`, `payment.failed`, and `order.paid`, PII stripping before persistence, and safe `PROVIDER_UNKNOWN` order reconciliation
+- `GET /api/payments/history` — strictly user-scoped orders, payments, refund records, pending/refundable balances, and active subscription summary
+- `POST /api/webhooks/razorpay` — raw-body HMAC-SHA256 webhook receiver (`express.raw()` mounted before `express.json()` and CSRF) using dedicated `RAZORPAY_WEBHOOK_SECRET`, `x-razorpay-event-id` transactional idempotency, PII stripping, and monotonic handling for `payment.authorized`, `payment.captured`, `payment.failed`, `order.paid`, `refund.created`, `refund.processed`, and `refund.failed`
+- `GET /api/admin/payments` — `ADMIN`-only paginated payment listing (`page`, `limit`, optional `status`) with refund balances and minimal subscriber/order fields
+- `POST /api/admin/payments/:paymentId/refunds` — `ADMIN`-only full/partial refund initiation with short `FOR UPDATE` reservation transaction (no open DB transaction during HTTP call), SHA-256 request fingerprint check, `X-Refund-Idempotency` header via Node built-in `fetch` with Basic Auth & bounded timeout, safe ambiguous reconciliation via `GET /payments/:id/refunds`, and monotonic state updates
+
+## Refund Policy & Limitations
+
+- **Demo subscription policy:** Only a **full** `PROCESSED` refund (`refunded_amount_paise === amount_paise`) revokes the subscription (`status = REVOKED`). **Partial** refunds, pending/created refunds, and failed refunds leave the subscription `ACTIVE`.
+- **Balance protection:** Refundable balance subtracts `PENDING` (including ambiguous outcomes), `CREATED`, and `PROCESSED` refunds inside a `FOR UPDATE` payment lock. Only confirmed `PROCESSED` refunds increment `payments.refunded_amount_paise` (recomputed via SQL `SUM`).
+- **Ambiguous timeouts / `409 Conflict`:** Reservation remains locked (`provider_outcome_unknown = true`). Retrying with the identical `idempotencyKey` and payload triggers safe lookup reconciliation before releasing or issuing another refund.
+- **Dashboard-initiated external refunds:** Refunds created outside this API (with no matching local reservation row) are logged as `IGNORED` (`refund_not_found`) because `refunds.initiated_by_id` requires an authorized internal admin user.
+- **Deferred:** Minimal frontend checkout/history/admin UI and live HTTPS webhook tunnel testing are deferred to Phase 5.
 
 ## Webhook Configuration & Retry Behavior
 

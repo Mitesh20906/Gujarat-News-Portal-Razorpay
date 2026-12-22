@@ -170,9 +170,11 @@ model Refund {
   paymentId        String       @map("payment_id") @db.Uuid
   orderId          String       @map("order_id") @db.Uuid
   initiatedById    String       @map("initiated_by_id") @db.Uuid
-  razorpayRefundId String?      @unique @map("razorpay_refund_id")
-  idempotencyKey   String       @unique @map("idempotency_key")
-  amountPaise      Int          @map("amount_paise")
+  razorpayRefundId       String?      @unique @map("razorpay_refund_id")
+  idempotencyKey         String       @unique @map("idempotency_key")
+  requestFingerprint     String       @map("request_fingerprint")
+  providerOutcomeUnknown Boolean      @default(false) @map("provider_outcome_unknown")
+  amountPaise            Int          @map("amount_paise")
   speed            RefundSpeed  @default(normal)
   status           RefundStatus @default(PENDING)
   reason           String?
