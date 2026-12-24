@@ -6,6 +6,86 @@
 
 body {
   font-family: var(--font-gujarati);
-  background-color: #f8fafc;
+  background-color: #f6f4ef;
   color: #0f172a;
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  background-color: rgba(15, 23, 42, 0.55);
+  backdrop-filter: blur(2px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.admin-table-wrap {
+  container-type: inline-size;
+  overflow-x: auto;
+  max-inline-size: 100%;
+}
+
+.admin-table {
+  border-collapse: separate;
+  border-spacing: 0;
+  width: 100%;
+}
+
+@container (width < 760px) {
+  .admin-table,
+  .admin-table thead,
+  .admin-table tbody,
+  .admin-table tr,
+  .admin-table th,
+  .admin-table td {
+    display: block;
+  }
+
+  .admin-table thead {
+    display: none;
+  }
+
+  .admin-table tbody tr {
+    margin-block-end: 1rem;
+    border: 1px solid #e7e5e4;
+    border-radius: 0.75rem;
+    background-color: #ffffff;
+    overflow: hidden;
+  }
+
+  .admin-table tbody th {
+    background-color: #f5f5f4;
+    border-bottom: 1px solid #e7e5e4;
+    padding: 0.75rem 1rem;
+  }
+
+  .admin-table tbody td {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 0.75rem;
+    border-bottom: 1px solid #f5f5f4;
+    padding: 0.6rem 1rem;
+    text-align: right;
+  }
+
+  .admin-table tbody td:last-child {
+    border-bottom: 0;
+    justify-content: flex-end;
+  }
+
+  .admin-table tbody td::before {
+    content: attr(data-label);
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: #57534e;
+    text-align: left;
+    flex-shrink: 0;
+  }
 }

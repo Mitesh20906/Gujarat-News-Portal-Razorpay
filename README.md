@@ -1,6 +1,6 @@
 # Gujarat News Portal — Razorpay Payments Integration (Test Mode)
 
-> **Status:** Phase 4 Complete (Admin-only idempotent refunds, `X-Refund-Idempotency` via Node built-in `fetch`, `refund.*` webhooks, payment/subscription refund state transitions, and extended history/admin pagination verified against PostgreSQL with mocked Razorpay responses; frontend checkout/history/admin UI and live sandbox tunnel deferred to Phase 5)
+> **Status:** Phase 5 Frontend Complete (Gujarati news portal UI, Auth, Razorpay Standard Checkout integration, Payment History + Retry, and Admin Refunds console verified via lint, build, and responsive browser checks; awaiting manual Razorpay Test Mode keys & webhook setup before live sandbox verification)
 
 Minimal regional Gujarati news portal (**ગુજરાત સમાચાર પોર્ટલ**) demonstrating **one-time** digital subscription payments using **Razorpay Test Mode**, **Express.js**, **Next.js (App Router, JS)**, **Tailwind CSS**, and **PostgreSQL + Prisma 6**.
 
@@ -48,8 +48,13 @@ Minimal regional Gujarati news portal (**ગુજરાત સમાચાર �
 │   ├── .env.example
 │   └── .env.test.example
 ├── frontend/
-│   ├── src/app/                                  # Minimal Gujarati portal shell (port 3004)
-│   ├── src/lib/api.js                            # Credentialed fetch + X-CSRF-Token helper
+│   ├── src/app/
+│   │   ├── page.js                               # Gujarati portal previews, live plans & Razorpay Checkout
+│   │   ├── auth/page.js                          # Login / Register (USER role)
+│   │   ├── history/page.js                       # User subscription status, history, refunds & Retry Payment
+│   │   └── admin/refunds/page.js                 # ADMIN-only paginated payments & full/partial refund modal
+│   ├── src/components/                           # AuthProvider, Navbar, StatusBadge
+│   ├── src/lib/                                  # api.js (CSRF + formatting), razorpayCheckout.js (SDK loader)
 │   └── .env.example
 ├── docs/PHASE_0_PLAN.md
 └── README.md
@@ -148,7 +153,20 @@ Health checks: `http://localhost:5004/api/health` and `http://localhost:5004/api
 - **Balance protection:** Refundable balance subtracts `PENDING` (including ambiguous outcomes), `CREATED`, and `PROCESSED` refunds inside a `FOR UPDATE` payment lock. Only confirmed `PROCESSED` refunds increment `payments.refunded_amount_paise` (recomputed via SQL `SUM`).
 - **Ambiguous timeouts / `409 Conflict`:** Reservation remains locked (`provider_outcome_unknown = true`). Retrying with the identical `idempotencyKey` and payload triggers safe lookup reconciliation before releasing or issuing another refund.
 - **Dashboard-initiated external refunds:** Refunds created outside this API (with no matching local reservation row) are logged as `IGNORED` (`refund_not_found`) because `refunds.initiated_by_id` requires an authorized internal admin user.
-- **Deferred:** Minimal frontend checkout/history/admin UI and live HTTPS webhook tunnel testing are deferred to Phase 5.
+- **Deferred:** Live Razorpay Test Mode API key configuration, optional public HTTPS webhook tunnel (`ngrok` or `cloudflared`), and end-to-end live sandbox recording.
+
+## Manual Razorpay Test Mode & Webhook Setup (Before Live Sandbox Testing)
+
+1. Sign in to the [Razorpay Dashboard](https://dashboard.razorpay.com/) and switch to **Test Mode** (never use Live keys).
+2. Go to **Account & Settings → API Keys → Generate Test Key**:
+   - Put `rzp_test_...` into `backend/.env` (`RAZORPAY_KEY_ID`) **and** `frontend/.env.local` (`NEXT_PUBLIC_RAZORPAY_KEY_ID`).
+   - Put the Key Secret into `backend/.env` (`RAZORPAY_KEY_SECRET`) **only** — never expose it in `frontend/`.
+3. Go to **Account & Settings → Webhooks → Add New Webhook**:
+   - Generate a **separate** random Webhook Secret (must differ from `RAZORPAY_KEY_SECRET`) and save it in `backend/.env` (`RAZORPAY_WEBHOOK_SECRET`).
+   - Subscribe to events: `payment.authorized`, `payment.captured`, `payment.failed`, `order.paid`, `refund.created`, `refund.processed`, `refund.failed`.
+   - Point the Webhook URL to `https://<your-approved-https-tunnel>/api/webhooks/razorpay` once you approve installing/running a tunnel (`ngrok` or `cloudflared`).
+4. *(Optional)* To test the Admin Refunds UI locally, add `SEED_ADMIN_EMAIL`, `SEED_ADMIN_NAME`, and `SEED_ADMIN_PASSWORD` in `backend/.env` and run `npm.cmd run prisma:seed`.
+5. Restart backend (`:5004`) and frontend (`:3004`). Test UPI success (`success@razorpay`), failure (`failure@razorpay`), or Visa test card `4100 2800 0000 1007`.
 
 ## Webhook Configuration & Retry Behavior
 
