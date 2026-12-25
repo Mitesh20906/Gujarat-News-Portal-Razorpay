@@ -602,4 +602,121 @@ describe('Phase 2 — Plans, Orders, Verification, Failure/Retry & History (Post
     expect(histB.body.orders).toHaveLength(0);
     expect(histB.body.activeSubscription).toBeNull();
   });
+
+  test('fresh CREATING order stays 409 ORDER_IN_PROGRESS without calling Razorpay', async () => {
+    const freshOrder = await prisma.order.create({
+      data: {
+        userId: userAAuth.user.id,
+        planId: monthlyPlan.id,
+        razorpayOrderId: null,
+        receipt: 'gnp_fresh_creating_001',
+        idempotencyKey: 'idem_fresh_create_001',
+        amountPaise: 9900,
+        currency: 'INR',
+        status: 'CREATING',
+      },
+    });
+
+    const res = await postWithAuth('/api/orders', userAAuth, {
+      planId: monthlyPlan.id,
+      idempotencyKey: 'idem_fresh_retry_002',
+    });
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('ORDER_IN_PROGRESS');
+    expect(res.body.orderId).toBe(freshOrder.id);
+    expect(mockRazorpay.orders.all).not.toHaveBeenCalled();
+    expect(mockRazorpay.orders.create).not.toHaveBeenCalled();
+
+    const stored = await prisma.order.findUnique({ where: { id: freshOrder.id } });
+    expect(stored.status).toBe('CREATING');
+  });
+
+  test('stale CREATING order reconciles existing Razorpay order, stays locked on lookup error, and expires only when confirmed absent', async () => {
+    const threeMinutesAgo = new Date(Date.now() - 3 * 60 * 1000);
+
+    // Case A: Stale CREATING order actually exists on Razorpay -> reconcile without duplicate create
+    const staleFound = await prisma.order.create({
+      data: {
+        userId: userAAuth.user.id,
+        planId: monthlyPlan.id,
+        razorpayOrderId: null,
+        receipt: 'gnp_stale_found_0001',
+        idempotencyKey: 'idem_stale_found_001',
+        amountPaise: 9900,
+        currency: 'INR',
+        status: 'CREATING',
+        createdAt: threeMinutesAgo,
+      },
+    });
+    mockRazorpay.orders.all.mockResolvedValueOnce({
+      items: [
+        {
+          id: 'order_STALE_FOUND_01',
+          receipt: staleFound.receipt,
+          amount: 9900,
+          currency: 'INR',
+          status: 'created',
+        },
+      ],
+    });
+    const recRes = await postWithAuth('/api/orders', userAAuth, {
+      planId: monthlyPlan.id,
+      idempotencyKey: 'idem_stale_found_retry',
+    });
+    expect(recRes.status).toBe(200);
+    expect(recRes.body.reconciled).toBe(true);
+    expect(recRes.body.order.razorpayOrderId).toBe('order_STALE_FOUND_01');
+    expect(mockRazorpay.orders.create).not.toHaveBeenCalled();
+
+    // Case B: Stale CREATING order where Razorpay lookup fails -> MUST stay locked as PROVIDER_UNKNOWN
+    const staleErr = await prisma.order.create({
+      data: {
+        userId: userBAuth.user.id,
+        planId: monthlyPlan.id,
+        razorpayOrderId: null,
+        receipt: 'gnp_stale_err_00001',
+        idempotencyKey: 'idem_stale_err_0001',
+        amountPaise: 9900,
+        currency: 'INR',
+        status: 'CREATING',
+        createdAt: threeMinutesAgo,
+      },
+    });
+    mockRazorpay.orders.all.mockRejectedValueOnce(new Error('temporary outage'));
+    const errRes = await postWithAuth('/api/orders', userBAuth, {
+      planId: monthlyPlan.id,
+      idempotencyKey: 'idem_stale_err_retry',
+    });
+    expect(errRes.status).toBe(503);
+    expect(errRes.body.code).toBe('ORDER_STATUS_UNKNOWN');
+    expect((await prisma.order.findUnique({ where: { id: staleErr.id } })).status).toBe(
+      'PROVIDER_UNKNOWN'
+    );
+    expect(mockRazorpay.orders.create).not.toHaveBeenCalled();
+
+    // Case C: Razorpay explicitly confirms receipt does NOT exist -> mark EXPIRED (row kept), allow clean next order
+    mockRazorpay.orders.all.mockResolvedValueOnce({ items: [] });
+    const expiredRes = await postWithAuth('/api/orders', userBAuth, {
+      planId: monthlyPlan.id,
+      idempotencyKey: 'idem_stale_err_retry',
+    });
+    expect(expiredRes.status).toBe(409);
+    expect(expiredRes.body.code).toBe('ORDER_EXPIRED');
+    expect((await prisma.order.findUnique({ where: { id: staleErr.id } })).status).toBe('EXPIRED');
+    expect(mockRazorpay.orders.create).not.toHaveBeenCalled();
+
+    // Next click with a new key cleanly creates exactly ONE fresh Razorpay order
+    mockRazorpay.orders.create.mockResolvedValueOnce({
+      id: 'order_AFTER_EXPIRE_1',
+      amount: 9900,
+      currency: 'INR',
+    });
+    const freshAfter = await postWithAuth('/api/orders', userBAuth, {
+      planId: monthlyPlan.id,
+      idempotencyKey: 'idem_after_expire_01',
+    });
+    expect(freshAfter.status).toBe(201);
+    expect(freshAfter.body.order.razorpayOrderId).toBe('order_AFTER_EXPIRE_1');
+    expect(mockRazorpay.orders.create).toHaveBeenCalledTimes(1);
+  });
 });

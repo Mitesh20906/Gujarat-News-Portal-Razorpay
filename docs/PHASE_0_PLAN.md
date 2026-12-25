@@ -1,5 +1,7 @@
 # Phase 0 Planning Document — Gujarat News Portal (Razorpay Payments)
 
+> **Note:** This is the original Phase 0 planning document preserved as an architectural and design reference. For the current final implementation status, API endpoints, database migrations, test results, and developer setup instructions, see [`README.md`](../README.md).
+
 ## 1. Environment & Tool Inspection Summary
 
 Inspected workspace: `C:\Users\User\Desktop\Internship Project\Rayzopay Task-3`

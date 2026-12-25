@@ -167,6 +167,7 @@ export default function HomePage() {
           title: "ઓર્ડર પહેલેથી જ પૂર્ણ થયો છે",
           message: "તમારું સબ્સ્ક્રિપ્શન પહેલેથી સક્રિય છે.",
         });
+        setBusyPlanId(null);
         return;
       }
 
@@ -284,6 +285,9 @@ export default function HomePage() {
 
       rzp.open();
     } catch (err) {
+      if (err.code === "ORDER_EXPIRED") {
+        delete planIdemKeysRef.current[plan.id];
+      }
       if (err.code === "ACTIVE_SUBSCRIPTION_EXISTS") {
         await loadSubscription();
       }
@@ -294,7 +298,9 @@ export default function HomePage() {
             ? "Razorpay Test Keys Not Configured"
             : err.code === "ORDER_STATUS_UNKNOWN"
               ? "Order Pending Reconciliation"
-              : "Order Error",
+              : err.code === "ORDER_EXPIRED"
+                ? "Previous Order Closed"
+                : "Order Error",
         message: err.message || "Unable to start checkout right now.",
         retryPlan: err.code === "ACTIVE_SUBSCRIPTION_EXISTS" ? null : plan,
       });
@@ -360,50 +366,6 @@ export default function HomePage() {
           )}
         </div>
       </section>
-
-      {/* Status notification banner */}
-      {banner && (
-        <div
-          role="status"
-          aria-live="polite"
-          className={`mt-6 rounded-xl border p-4 ${bannerToneClasses[banner.tone] || bannerToneClasses.info}`}
-        >
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <p className="text-sm font-semibold">{banner.title}</p>
-              <p className="mt-1 text-sm opacity-90">{banner.message}</p>
-            </div>
-            <div className="flex items-center gap-2">
-              {banner.showAuthLink && (
-                <Link
-                  href="/auth"
-                  className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white"
-                >
-                  Login / Register
-                </Link>
-              )}
-              {banner.retryPlan && (
-                <button
-                  type="button"
-                  onClick={() => startCheckout(banner.retryPlan)}
-                  disabled={busyPlanId !== null}
-                  className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer disabled:opacity-50"
-                >
-                  ફરી પ્રયાસ કરો (Retry)
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setBanner(null)}
-                aria-label="Dismiss notification"
-                className="rounded-lg px-2 py-1 text-xs font-semibold opacity-70 hover:opacity-100 cursor-pointer"
-              >
-                ✕
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* News preview section */}
       <section className="mt-10" aria-labelledby="news-heading">
@@ -485,6 +447,50 @@ export default function HomePage() {
             INR • Test Mode
           </span>
         </div>
+
+        {/* Checkout status/error feedback displayed directly above plan cards */}
+        {banner && (
+          <div
+            role={banner.tone === "error" ? "alert" : "status"}
+            aria-live="polite"
+            className={`mt-5 rounded-xl border p-4 ${bannerToneClasses[banner.tone] || bannerToneClasses.info}`}
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <p className="text-sm font-semibold">{banner.title}</p>
+                <p className="mt-1 text-sm opacity-90">{banner.message}</p>
+              </div>
+              <div className="flex items-center gap-2">
+                {banner.showAuthLink && (
+                  <Link
+                    href="/auth"
+                    className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white"
+                  >
+                    Login / Register
+                  </Link>
+                )}
+                {banner.retryPlan && (
+                  <button
+                    type="button"
+                    onClick={() => startCheckout(banner.retryPlan)}
+                    disabled={busyPlanId !== null}
+                    className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+                  >
+                    ફરી પ્રયાસ કરો (Retry)
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setBanner(null)}
+                  aria-label="Dismiss notification"
+                  className="rounded-lg px-2 py-1 text-xs font-semibold opacity-70 hover:opacity-100 cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {plansLoading ? (
           <div className="mt-5 grid gap-5 sm:grid-cols-2" aria-label="Loading plans">

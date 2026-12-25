@@ -12,6 +12,8 @@ const {
   isRetryEligibleOrder,
 } = require('../lib/paymentState');
 
+const STALE_CREATING_MS = 2 * 60 * 1000;
+
 const createOrderSchema = z
   .object({
     planId: z.string().uuid('Valid planId UUID is required'),
@@ -58,6 +60,7 @@ function createOrdersRouter({
   authMiddleware,
   getRazorpayClient,
   orderRateLimitMax = 20,
+  staleCreatingMs = STALE_CREATING_MS,
 }) {
   const router = express.Router();
 
@@ -99,15 +102,54 @@ function createOrdersRouter({
       });
     }
 
-    if (existing.status === 'CREATING') {
-      return res.status(409).json({
-        error: 'An order creation request is already in progress. Please wait and retry.',
-        code: 'ORDER_IN_PROGRESS',
-        orderId: existing.id,
+    let currentOrder = existing;
+
+    if (currentOrder.status === 'CREATING') {
+      const ageMs = Date.now() - new Date(currentOrder.createdAt).getTime();
+      if (ageMs < staleCreatingMs) {
+        return res.status(409).json({
+          error: 'An order creation request is already in progress. Please wait and retry.',
+          code: 'ORDER_IN_PROGRESS',
+          orderId: currentOrder.id,
+        });
+      }
+
+      // Guarded transition of stale CREATING reservation -> PROVIDER_UNKNOWN so we
+      // reconcile safely against Razorpay before releasing or creating anything new.
+      await prisma.order.updateMany({
+        where: { id: currentOrder.id, status: 'CREATING', razorpayOrderId: null },
+        data: { status: 'PROVIDER_UNKNOWN' },
       });
+
+      currentOrder = await prisma.order.findUnique({ where: { id: currentOrder.id } });
+      if (!currentOrder) {
+        return res.status(409).json({
+          error: 'Previous order reservation is no longer available. Please retry.',
+          code: 'ORDER_EXPIRED',
+        });
+      }
+
+      if (SETTLED_ORDER_STATUSES.includes(currentOrder.status)) {
+        return res.status(200).json({
+          order: serializeOrder(currentOrder, plan),
+          reused: true,
+          alreadyPaid: true,
+        });
+      }
+
+      if (
+        (currentOrder.status === 'CREATED' || currentOrder.status === 'ATTEMPTED') &&
+        currentOrder.razorpayOrderId
+      ) {
+        return res.status(200).json({
+          order: serializeOrder(currentOrder, plan),
+          reused: true,
+          checkoutKeyId: env.RAZORPAY_KEY_ID || null,
+        });
+      }
     }
 
-    if (existing.status === 'PROVIDER_UNKNOWN') {
+    if (currentOrder.status === 'PROVIDER_UNKNOWN') {
       // Safe reconciliation: look up by unique receipt before deciding anything.
       // Never blindly create a second Razorpay order while outcome is unknown.
       let razorpay;
@@ -117,49 +159,82 @@ function createOrdersRouter({
         return res.status(503).json({
           error: 'Previous order status is unknown and payment provider is unavailable.',
           code: 'ORDER_STATUS_UNKNOWN',
-          orderId: existing.id,
+          orderId: currentOrder.id,
         });
       }
 
+      let confirmedMissing = false;
       try {
         const lookup = await withTimeout(
-          razorpay.orders.all({ receipt: existing.receipt }),
+          razorpay.orders.all({ receipt: currentOrder.receipt }),
           10000
         );
-        const items = lookup && Array.isArray(lookup.items) ? lookup.items : [];
-        const matched = items.find(
-          (item) =>
-            item &&
-            item.receipt === existing.receipt &&
-            item.amount === existing.amountPaise &&
-            item.currency === existing.currency &&
-            typeof item.id === 'string' &&
-            item.id.startsWith('order_')
-        );
+        const items = lookup && Array.isArray(lookup.items) ? lookup.items : null;
+        if (items) {
+          const matched = items.find(
+            (item) =>
+              item &&
+              item.receipt === currentOrder.receipt &&
+              item.amount === currentOrder.amountPaise &&
+              item.currency === currentOrder.currency &&
+              typeof item.id === 'string' &&
+              item.id.startsWith('order_')
+          );
 
-        if (matched) {
-          const reconciled = await prisma.order.update({
-            where: { id: existing.id },
-            data: {
-              razorpayOrderId: matched.id,
-              status: 'CREATED',
-            },
-          });
-          return res.status(200).json({
-            order: serializeOrder(reconciled, plan),
-            reused: true,
-            reconciled: true,
-            checkoutKeyId: env.RAZORPAY_KEY_ID || null,
-          });
+          if (matched) {
+            await prisma.order.updateMany({
+              where: {
+                id: currentOrder.id,
+                status: 'PROVIDER_UNKNOWN',
+                razorpayOrderId: null,
+              },
+              data: {
+                razorpayOrderId: matched.id,
+                status: 'CREATED',
+              },
+            });
+            const reconciled = await prisma.order.findUnique({ where: { id: currentOrder.id } });
+            if (reconciled && reconciled.razorpayOrderId) {
+              return res.status(200).json({
+                order: serializeOrder(reconciled, plan),
+                reused: true,
+                reconciled: true,
+                checkoutKeyId: env.RAZORPAY_KEY_ID || null,
+              });
+            }
+          } else {
+            const ageMs = Date.now() - new Date(currentOrder.createdAt).getTime();
+            confirmedMissing = ageMs >= staleCreatingMs;
+          }
         }
       } catch {
-        // Still unknown — stay conservative.
+        // Still unknown — stay conservative and keep reservation locked.
+      }
+
+      if (confirmedMissing) {
+        // Razorpay explicitly returned no order for this receipt after the stale
+        // window elapsed. Mark EXPIRED to preserve audit history while releasing
+        // the open-order partial unique index safely.
+        await prisma.order.updateMany({
+          where: {
+            id: currentOrder.id,
+            status: 'PROVIDER_UNKNOWN',
+            razorpayOrderId: null,
+          },
+          data: { status: 'EXPIRED' },
+        });
+        return res.status(409).json({
+          error:
+            'Previous pending order was not created on Razorpay and has been safely closed. Please retry payment.',
+          code: 'ORDER_EXPIRED',
+          orderId: currentOrder.id,
+        });
       }
 
       return res.status(503).json({
         error: 'Previous order outcome is pending reconciliation. Please retry shortly.',
         code: 'ORDER_STATUS_UNKNOWN',
-        orderId: existing.id,
+        orderId: currentOrder.id,
       });
     }
 
@@ -305,10 +380,10 @@ function createOrdersRouter({
         });
       }
 
-      // Ambiguous timeout / network / 5xx — mark PROVIDER_UNKNOWN so retries
+      // Ambiguous timeout / network / 5xx — mark PROVIDER_UNKNOWN (guarded) so retries
       // reconcile by receipt instead of creating a duplicate Razorpay order.
-      await prisma.order.update({
-        where: { id: reservation.id },
+      await prisma.order.updateMany({
+        where: { id: reservation.id, status: 'CREATING', razorpayOrderId: null },
         data: { status: 'PROVIDER_UNKNOWN' },
       });
       return res.status(503).json({
@@ -324,8 +399,8 @@ function createOrdersRouter({
       rzpOrder.amount !== plan.amountPaise ||
       rzpOrder.currency !== plan.currency
     ) {
-      await prisma.order.update({
-        where: { id: reservation.id },
+      await prisma.order.updateMany({
+        where: { id: reservation.id, status: 'CREATING', razorpayOrderId: null },
         data: { status: 'PROVIDER_UNKNOWN' },
       });
       return res.status(502).json({

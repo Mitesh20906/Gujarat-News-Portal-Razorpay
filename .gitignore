@@ -33,9 +33,15 @@ Thumbs.db
 # Prisma generated client (if custom output used)
 backend/src/generated/
 
+# Auto-generated Next.js agent instruction file
+frontend/AGENTS.md
+
 # Local certs / tunnel configs / recordings
 *.pem
 *.key
 ngrok.yml
 *.mp4
 *.mov
+
+# Local submission archive
+Gujarat_News_Portal_Razorpay_Task_3.zip

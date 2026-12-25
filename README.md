@@ -1,17 +1,16 @@
 # Gujarat News Portal — Razorpay Payments Integration (Test Mode)
 
-> **Status:** Phase 5 Frontend Complete (Gujarati news portal UI, Auth, Razorpay Standard Checkout integration, Payment History + Retry, and Admin Refunds console verified via lint, build, and responsive browser checks; awaiting manual Razorpay Test Mode keys & webhook setup before live sandbox verification)
+> **Status:** Complete & Submission-Ready (Test Mode verified end-to-end with real Razorpay orders, payment failure/retry, signature verification, real `payment.failed` webhook delivery via `zrok`, and `33/33` automated backend integration tests against PostgreSQL)
 
-Minimal regional Gujarati news portal (**ગુજરાત સમાચાર પોર્ટલ**) demonstrating **one-time** digital subscription payments using **Razorpay Test Mode**, **Express.js**, **Next.js (App Router, JS)**, **Tailwind CSS**, and **PostgreSQL + Prisma 6**.
+Minimal regional Gujarati news portal (**ગુજરાત સમાચાર પોર્ટલ**) demonstrating **one-time** digital subscription payments using **Razorpay Test Mode**, **Express.js 5**, **Next.js 16 (App Router, JS)**, **Tailwind CSS 4**, and **PostgreSQL 17 + Prisma 6**.
 
 ## Official Task Deliverables
 
-- Server-side Razorpay order creation (prices calculated strictly from PostgreSQL, never trusted from client)
-- Payment signature verification (`HMAC-SHA256`, timing-safe)
-- Verified webhook handling using the **raw request body** with idempotency and out-of-order safety
-- Refund flow (admin-only, full and partial, capped to remaining captured amount, idempotent) and user-scoped payment history
-- PostgreSQL schema with `ON DELETE RESTRICT` foreign keys, `CHECK` constraints, unique indexes, and Prisma migrations
-- Developer setup guide, automated test suite (Jest + Supertest), and sandbox flow recording (final submission)
+- **Server-side order creation** (`POST /api/orders`) — prices/currency computed strictly from PostgreSQL, reservation row + partial unique index concurrency guard, stale `CREATING` (> 2 min) safe reconciliation via `PROVIDER_UNKNOWN`, and zero duplicate orders on retry
+- **Checkout payment verification** (`POST /api/payments/verify`) — ownership check, timing-safe `HMAC-SHA256` verification using server-stored `razorpayOrderId`, server-to-server `payments.fetch` confirmation (`captured` required), and idempotent transactional subscription activation
+- **Verified raw-body webhooks with idempotency** (`POST /api/webhooks/razorpay`) — `express.raw()` mounted before `express.json()` and CSRF, dedicated `RAZORPAY_WEBHOOK_SECRET`, `x-razorpay-event-id` transactional deduplication, PII stripping, monotonic out-of-order safety, and rollback-safe `500` retries for all 7 required events
+- **Refund flow & payment history** (`POST /api/admin/payments/:paymentId/refunds`, `GET /api/admin/payments`, `GET /api/payments/history`) — `ADMIN`-only full/partial refunds with `FOR UPDATE` reservation lock, request fingerprinting, `X-Refund-Idempotency` header via Node built-in `fetch` (bounded timeout), ambiguous-outcome reconciliation, and strict user-scoped payment history
+- **PostgreSQL integrity** — 7 tables, **10** `ON DELETE RESTRICT` foreign keys (`0` cascades), **10** `CHECK` constraints, **18** unique indexes, partial open-order unique index, and **4** Prisma migrations
 
 ## Out of Scope
 
@@ -24,7 +23,7 @@ Minimal regional Gujarati news portal (**ગુજરાત સમાચાર �
 
 | Component | Stack | Port |
 | --- | --- | --- |
-| Frontend | Next.js 16 App Router (JS) + Tailwind CSS 4 | `3004` |
+| Frontend | Next.js 16 App Router (JS) + React 19 + Tailwind CSS 4 | `3004` |
 | Backend | Node.js + Express 5 (CommonJS) + Prisma 6 + Razorpay SDK + Zod 4 | `5004` |
 | Database | PostgreSQL 17 | `5432` |
 
@@ -33,9 +32,13 @@ Minimal regional Gujarati news portal (**ગુજરાત સમાચાર �
 ├── backend/
 │   ├── prisma/
 │   │   ├── schema.prisma                         # 7 tables, enums, ON DELETE RESTRICT FKs
-│   │   ├── sql/check_constraints.sql             # Mandatory PostgreSQL CHECK constraints
-│   │   ├── migrations/                           # Initial + Phase 2 order idempotency migrations
-│   │   └── seed.js                               # Idempotent plans + env-only demo accounts
+│   │   ├── sql/check_constraints.sql             # Reference copy of CHECK constraints (applied in init migration)
+│   │   ├── migrations/                           # 4 applied migrations + migration_lock.toml
+│   │   │   ├── 20261222000000_init/
+│   │   │   ├── 20261222010000_add_order_pending_statuses/
+│   │   │   ├── 20261222010100_orders_open_unique_index/
+│   │   │   └── 20261222020000_phase4_refund_idempotency/
+│   │   └── seed.js                               # Idempotent plans + optional env-only demo accounts
 │   ├── src/
 │   │   ├── config/env.js                         # Zod env validation + rzp_live_ guardrail
 │   │   ├── lib/                                  # prisma.js, crypto.js, razorpay.js, paymentState.js
@@ -44,7 +47,7 @@ Minimal regional Gujarati news portal (**ગુજરાત સમાચાર �
 │   │   ├── services/                             # paymentSettlement.js, refundSettlement.js
 │   │   ├── app.js
 │   │   └── server.js
-│   ├── tests/                                    # phase1–phase4 suites (PostgreSQL + mocked/synthetic Razorpay)
+│   ├── tests/                                    # phase1–phase4 Jest + Supertest integration suites
 │   ├── .env.example
 │   └── .env.test.example
 ├── frontend/
@@ -56,17 +59,18 @@ Minimal regional Gujarati news portal (**ગુજરાત સમાચાર �
 │   ├── src/components/                           # AuthProvider, Navbar, StatusBadge
 │   ├── src/lib/                                  # api.js (CSRF + formatting), razorpayCheckout.js (SDK loader)
 │   └── .env.example
-├── docs/PHASE_0_PLAN.md
+├── docs/
+│   └── PHASE_0_PLAN.md                           # Original Phase 0 planning reference
 └── README.md
 ```
 
 ## Developer Setup (Windows PowerShell)
 
-PowerShell blocks `npm.ps1` by default on this system — use `npm.cmd` and `npx.cmd`.
+PowerShell blocks `npm.ps1` by default on this machine — use `npm.cmd` and `npx.cmd`.
 
 ### 1. Provision Isolated PostgreSQL 17 Databases (Admin Required)
 
-Run in `psql` as a PostgreSQL administrator (`postgres`), replacing `STRONG_PASSWORD` with a real local password:
+Run in `psql -U postgres`, replacing `STRONG_PASSWORD` with a real local password:
 
 ```sql
 CREATE ROLE media_payments_app WITH LOGIN PASSWORD 'STRONG_PASSWORD';
@@ -85,106 +89,107 @@ GRANT ALL ON SCHEMA public TO media_payments_app;
 GRANT ALL ON SCHEMA public TO media_payments_app;
 ```
 
-### 2. Configure Environment Files
+### 2. Configure Environment Files (Never Commit Secrets)
 
 - Copy `backend/.env.example` → `backend/.env`
 - Copy `backend/.env.test.example` → `backend/.env.test`
 - Copy `frontend/.env.example` → `frontend/.env.local`
-- Set the `media_payments_app` password in both backend env files and generate a random `SESSION_SECRET`:
+- Generate random secrets locally (do **not** reuse `RAZORPAY_KEY_SECRET` for `RAZORPAY_WEBHOOK_SECRET`):
 
 ```powershell
 node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 ```
 
-### 3. Install, Migrate, Seed & Verify
+- Add your Razorpay **Test Mode** credentials:
+  - `backend/.env`: `RAZORPAY_KEY_ID` (`rzp_test_...`), `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` (separate random secret)
+  - `frontend/.env.local`: `NEXT_PUBLIC_RAZORPAY_KEY_ID` (same `rzp_test_...` value — **never** put secrets here)
+  - *(Optional)* Set `SEED_ADMIN_EMAIL`, `SEED_ADMIN_NAME`, and `SEED_ADMIN_PASSWORD` in `backend/.env` to seed an `ADMIN` account for `/admin/refunds`.
+
+### 3. Install Dependencies, Apply Migrations & Seed
 
 ```powershell
 cd backend
-npm.cmd install
+npm.cmd ci
 npx.cmd prisma generate
 npx.cmd prisma migrate deploy
-npm.cmd run prisma:seed
-npm.cmd test
+npx.cmd run prisma:seed
 
-cd ..\frontend
-npm.cmd install
-npm.cmd run lint
-npm.cmd run build
-```
-
-To apply the same migration to the isolated test DB:
-
-```powershell
-cd backend
+# Apply migrations to isolated test DB
 $env:DATABASE_URL="postgresql://media_payments_app:STRONG_PASSWORD@localhost:5432/media_payments_test?schema=public"
 npx.cmd prisma migrate deploy
+npx.cmd prisma migrate status
+
+cd ..\frontend
+npm.cmd ci
 ```
+
+The seed script is idempotent and inserts `MONTHLY_PASS` (₹99 / `9900` paise / 30 days) and `ANNUAL_PASS` (₹499 / `49900` paise / 365 days).
 
 ### 4. Run Locally
 
 ```powershell
-# Terminal 1 (Backend on :5004)
+# Terminal 1 — Backend API on http://localhost:5004
 cd backend
-npm.cmd run dev
+npm.cmd start
 
-# Terminal 2 (Frontend on :3004)
+# Terminal 2 — Frontend on http://localhost:3004
 cd frontend
-npm.cmd run dev
+npm.cmd run build
+npm.cmd start
 ```
 
 Health checks: `http://localhost:5004/api/health` and `http://localhost:5004/api/health/db`.
 
-## Implemented API Endpoints (Through Phase 4)
+### 5. Local Webhook Testing with `zrok` (Official Razorpay Recommendation)
 
-- `GET /api/health` and `GET /api/health/db` — liveness and PostgreSQL connectivity checks
-- `GET /api/auth/csrf`, `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `GET /api/auth/admin-check` — minimal auth, CSRF, rate limiting, and `USER`/`ADMIN` RBAC
-- `GET /api/plans` — active subscription plans (`MONTHLY_PASS`, `ANNUAL_PASS`) from PostgreSQL
-- `POST /api/orders` — server-priced Razorpay order creation with reservation row, partial unique index concurrency guard, idempotency replay, and ambiguous-timeout receipt reconciliation
-- `POST /api/payments/verify` — ownership check, timing-safe HMAC-SHA256 verification using server-stored `razorpayOrderId`, server-to-server `payments.fetch` confirmation (`captured` required), and transactional idempotent subscription activation
+Razorpay cannot deliver webhooks to `localhost` and officially **blacklists** common tunneling domains such as `ngrok.io` and `loca.lt` (and in testing, `*.trycloudflare.com` quick tunnels also received zero deliveries from Razorpay). Razorpay's official documentation recommends **`zrok`** for local webhook testing:
+
+1. Install the official **`zrok2`** CLI for Windows (`openziti/zrok` release, verify SHA-256).
+2. Create a free account at [myzrok.io](https://myzrok.io/) and enable your environment locally with `zrok2 enable <YOUR_TOKEN>` (never commit or share your token).
+3. Run a minimal local webhook-only forwarding proxy (e.g., on `127.0.0.1:5005`) that forwards **only** exact `POST /api/webhooks/razorpay` raw bytes + `Content-Type`, `X-Razorpay-Signature`, and `x-razorpay-event-id` headers to `127.0.0.1:5004`, returning `404` for every other route/method.
+4. Expose only that proxy with `zrok2 share public http://127.0.0.1:5005`.
+5. In **Razorpay Dashboard → Test Mode → Account & Settings → Webhooks**, configure:
+   - **URL:** `https://<your-zrok-share>/api/webhooks/razorpay` (no trailing slash)
+   - **Secret:** your local `RAZORPAY_WEBHOOK_SECRET` (distinct from `RAZORPAY_KEY_SECRET`)
+   - **Events:** `payment.authorized`, `payment.captured`, `payment.failed`, `order.paid`, `refund.created`, `refund.processed`, `refund.failed`
+
+## Implemented API Endpoints
+
+- `GET /api/health`, `GET /api/health/db` — liveness and PostgreSQL connectivity checks
+- `GET /api/auth/csrf`, `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `GET /api/auth/admin-check` — minimal auth (`scrypt` + signed `HttpOnly` `SameSite=Lax` cookie), double-submit CSRF + `Origin` check, rate limiting, and `USER`/`ADMIN` RBAC
+- `GET /api/plans` — active subscription plans (`MONTHLY_PASS`, `ANNUAL_PASS`)
+- `POST /api/orders` — server-priced Razorpay order creation with reservation row, partial unique index concurrency guard, idempotency replay, stale `CREATING` (> 2 min) safe reconciliation (`PROVIDER_UNKNOWN` → reconcile or `EXPIRED` only after Razorpay confirms absence)
+- `POST /api/payments/verify` — ownership check, timing-safe HMAC-SHA256 verification using server-stored `razorpayOrderId`, server-to-server `payments.fetch` confirmation (`captured` required), and idempotent transactional subscription activation
 - `POST /api/payments/failure` — untrusted client failure logging (never overwrites `AUTHORIZED`/`CAPTURED`/`PAID`) keeping unpaid orders eligible for retry
 - `GET /api/payments/history` — strictly user-scoped orders, payments, refund records, pending/refundable balances, and active subscription summary
-- `POST /api/webhooks/razorpay` — raw-body HMAC-SHA256 webhook receiver (`express.raw()` mounted before `express.json()` and CSRF) using dedicated `RAZORPAY_WEBHOOK_SECRET`, `x-razorpay-event-id` transactional idempotency, PII stripping, and monotonic handling for `payment.authorized`, `payment.captured`, `payment.failed`, `order.paid`, `refund.created`, `refund.processed`, and `refund.failed`
-- `GET /api/admin/payments` — `ADMIN`-only paginated payment listing (`page`, `limit`, optional `status`) with refund balances and minimal subscriber/order fields
-- `POST /api/admin/payments/:paymentId/refunds` — `ADMIN`-only full/partial refund initiation with short `FOR UPDATE` reservation transaction (no open DB transaction during HTTP call), SHA-256 request fingerprint check, `X-Refund-Idempotency` header via Node built-in `fetch` with Basic Auth & bounded timeout, safe ambiguous reconciliation via `GET /payments/:id/refunds`, and monotonic state updates
+- `POST /api/webhooks/razorpay` — raw-body HMAC-SHA256 webhook receiver (`express.raw()` mounted before `express.json()` and CSRF), dedicated `RAZORPAY_WEBHOOK_SECRET`, `x-razorpay-event-id` idempotency, PII stripping, monotonic state guards for all 7 events, and rollback-safe `500` retries
+- `GET /api/admin/payments` — `ADMIN`-only paginated listing (`page`, `limit` ≤ 50, optional `status`) with refund balances
+- `POST /api/admin/payments/:paymentId/refunds` — `ADMIN`-only full/partial refund initiation with short `FOR UPDATE` reservation transaction (no DB transaction held open during external HTTP call), request fingerprint check, `X-Refund-Idempotency` via Node built-in `fetch`, bounded timeout, and safe ambiguous reconciliation
 
-## Refund Policy & Limitations
+## Policy & Limitations
 
-- **Demo subscription policy:** Only a **full** `PROCESSED` refund (`refunded_amount_paise === amount_paise`) revokes the subscription (`status = REVOKED`). **Partial** refunds, pending/created refunds, and failed refunds leave the subscription `ACTIVE`.
-- **Balance protection:** Refundable balance subtracts `PENDING` (including ambiguous outcomes), `CREATED`, and `PROCESSED` refunds inside a `FOR UPDATE` payment lock. Only confirmed `PROCESSED` refunds increment `payments.refunded_amount_paise` (recomputed via SQL `SUM`).
-- **Ambiguous timeouts / `409 Conflict`:** Reservation remains locked (`provider_outcome_unknown = true`). Retrying with the identical `idempotencyKey` and payload triggers safe lookup reconciliation before releasing or issuing another refund.
-- **Dashboard-initiated external refunds:** Refunds created outside this API (with no matching local reservation row) are logged as `IGNORED` (`refund_not_found`) because `refunds.initiated_by_id` requires an authorized internal admin user.
-- **Deferred:** Live Razorpay Test Mode API key configuration, optional public HTTPS webhook tunnel (`ngrok` or `cloudflared`), and end-to-end live sandbox recording.
+- **Subscription refund policy:** Only a **full** `PROCESSED` refund (`refunded_amount_paise === amount_paise`) revokes the subscription (`status = REVOKED`). Partial, pending, and failed refunds leave the subscription `ACTIVE`.
+- **Balance protection:** Available refundable balance subtracts `PENDING` (including ambiguous outcomes), `CREATED`, and `PROCESSED` refunds inside a `FOR UPDATE` lock. Only confirmed `PROCESSED` refunds increment `payments.refunded_amount_paise`.
+- **External Dashboard refunds:** Refunds created directly outside this API (no local reservation row) are safely recorded as `IGNORED` (`refund_not_found`) because `refunds.initiated_by_id` requires an authorized internal admin user.
+- **Razorpay SDK note:** `razorpay@2.9.9` `payments.refund()` does not forward custom HTTP headers, so refunds use Node 24's built-in `fetch` with Basic Auth and `X-Refund-Idempotency`.
 
-## Manual Razorpay Test Mode & Webhook Setup (Before Live Sandbox Testing)
+## Verification & Testing Results
 
-1. Sign in to the [Razorpay Dashboard](https://dashboard.razorpay.com/) and switch to **Test Mode** (never use Live keys).
-2. Go to **Account & Settings → API Keys → Generate Test Key**:
-   - Put `rzp_test_...` into `backend/.env` (`RAZORPAY_KEY_ID`) **and** `frontend/.env.local` (`NEXT_PUBLIC_RAZORPAY_KEY_ID`).
-   - Put the Key Secret into `backend/.env` (`RAZORPAY_KEY_SECRET`) **only** — never expose it in `frontend/`.
-3. Go to **Account & Settings → Webhooks → Add New Webhook**:
-   - Generate a **separate** random Webhook Secret (must differ from `RAZORPAY_KEY_SECRET`) and save it in `backend/.env` (`RAZORPAY_WEBHOOK_SECRET`).
-   - Subscribe to events: `payment.authorized`, `payment.captured`, `payment.failed`, `order.paid`, `refund.created`, `refund.processed`, `refund.failed`.
-   - Point the Webhook URL to `https://<your-approved-https-tunnel>/api/webhooks/razorpay` once you approve installing/running a tunnel (`ngrok` or `cloudflared`).
-4. *(Optional)* To test the Admin Refunds UI locally, add `SEED_ADMIN_EMAIL`, `SEED_ADMIN_NAME`, and `SEED_ADMIN_PASSWORD` in `backend/.env` and run `npm.cmd run prisma:seed`.
-5. Restart backend (`:5004`) and frontend (`:3004`). Test UPI success (`success@razorpay`), failure (`failure@razorpay`), or Visa test card `4100 2800 0000 1007`.
+```powershell
+# Backend integration tests (runs against isolated media_payments_test PostgreSQL DB)
+cd backend
+npm.cmd test
 
-## Webhook Configuration & Retry Behavior
+# Frontend lint & production build
+cd ..\frontend
+npm.cmd run lint
+npm.cmd run build
+```
 
-- Configure a **separate** `RAZORPAY_WEBHOOK_SECRET` in `backend/.env` (the server returns `503` if it is blank, placeholder, or matches `RAZORPAY_KEY_SECRET`).
-- **Response semantics:**
-  - `401` — missing/invalid `X-Razorpay-Signature` (verified over exact raw bytes with `crypto.timingSafeEqual`).
-  - `400` — missing `x-razorpay-event-id`, malformed JSON, or non-raw body.
-  - `200` — event committed (`processed`), duplicate replay (`duplicate_ignored`), or unrelated/unknown/mismatched event (`ignored`, prevents endless retries and webhook auto-disable).
-  - `500` — transient processing/DB error (entire PostgreSQL transaction including `webhook_events` insert is rolled back so Razorpay retries under exponential backoff for up to 24 hours).
-- **Deferred:** Refund APIs and `refund.*` webhook events are deferred to Phase 4. Public HTTPS tunnel setup (`ngrok`/`cloudflared`) for live Razorpay Test Mode delivery is deferred to Phase 5.
+- **Backend Automated Tests:** **4/4 suites, 33/33 passed** (`phase1.test.js` auth/RBAC/CSRF/env guardrails, `phase2.test.js` orders/concurrency/stale `CREATING` recovery/verify/failure/history, `phase3.test.js` raw-body HMAC/idempotency/out-of-order/rollback/reconciliation, `phase4.test.js` refunds/concurrency/fingerprint/`X-Refund-Idempotency`/webhook-before-API race/revocation).
+- **Frontend Lint & Build:** ESLint **0 errors, 0 warnings**; Next.js `16.5.3` Turbopack production build passed (`/`, `/auth`, `/history`, `/admin/refunds`).
+- **Live Razorpay Test Mode Verification:** Confirmed real `MONTHLY_PASS` (₹99) orders, multi-attempt failure & retry on the same order, `CAPTURED` verification via Razorpay API, `ACTIVE` subscription unlock, and a genuine Razorpay-delivered `payment.failed` webhook through **`zrok`** verified by HMAC signature and persisted as `PROCESSED` in `media_payments_dev.webhook_events`. *(Refund execution against real Razorpay API uses the same verified endpoints; live sandbox refund walkthrough can be run anytime with a seeded `ADMIN` account.)*
 
-## Phase 1–3 Implementation Notes
+## Planning Reference
 
-- **Razorpay SDK check:** In `razorpay@2.9.9`, `razorpay.payments.refund(paymentId, params, callback)` does **not** forward custom HTTP headers. In Phase 3, refunds will send `X-Refund-Idempotency` via Node 24's built-in `fetch` with Basic Auth.
-- **No `ON DELETE CASCADE`:** All 10 foreign keys in the initial migration use `ON DELETE RESTRICT`.
-- **Auth & CSRF:** `crypto.scrypt` password hashing, HMAC-signed `HttpOnly` `SameSite=Lax` session cookie (`gnp_session`), double-submit CSRF cookie/header (`gnp_csrf` / `X-CSRF-Token`) + `Origin` check, and login/register rate limiting (`express-rate-limit`).
-- **Webhook tunnel:** Deferred until Phase 5 live sandbox webhook testing.
-
-## Planning Document
-
-- Architecture, state machines, API contract, security controls, and sandbox test plan: [`docs/PHASE_0_PLAN.md`](docs/PHASE_0_PLAN.md)
+- Original Phase 0 architectural & design plan: [`docs/PHASE_0_PLAN.md`](docs/PHASE_0_PLAN.md)
